@@ -1,0 +1,33 @@
+name: テスト
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.13']
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: uvを導入
+        run: |
+          python3 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/python" -m pip install uv==0.13.9
+          echo "$RUNNER_TEMP/uv/bin" >> "$GITHUB_PATH"
+      - name: Pythonテスト
+        env:
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          uv sync --locked --python "$PYTHON_VERSION"
+          uv run --python "$PYTHON_VERSION" python --version
+          uv run --python "$PYTHON_VERSION" python -c 'import os, sys; assert f"{sys.version_info.major}.{sys.version_info.minor}" == os.environ["PYTHON_VERSION"]'
+          uv run --python "$PYTHON_VERSION" pytest -q

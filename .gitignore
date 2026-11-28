@@ -1,0 +1,17 @@
+.runs/
+.env
+.env.*
+!.env.example
+*.pcap
+*.pcapng
+*.cap
+captures/
+recordings/
+*.wav
+*.aiff
+*.m4a
+.venv/
+__pycache__/
+.pii-denylist
+.pytest_cache/
+*.pyc
