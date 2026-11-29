@@ -118,6 +118,18 @@ def test_grokwatch_is_not_imported_or_referenced_by_runtime_scripts():
     assert not any(path.endswith(forbidden) for path in tracked)
 
 
+def test_test_report_marks_logging_hardware_results_unverified():
+    report = read("docs/TEST_REPORT.md")
+    _, section = report.split("## P4-2 ログ", 1)
+    section = section.split("\n## ", 1)[0]
+    assert "| 項目 | 実装済み | テスト済み | 実機検証済み |" in section
+    rows = [line.split("|")[1:-1] for line in section.splitlines() if line.startswith("| ")][1:]
+    assert [row[0].strip() for row in rows] == [
+        "本文を出さないログ", "ローテーション", "ログ先（macOS）", "CLI・パイプライン接続",
+    ]
+    assert all(len(row) == 4 and row[-1].strip() == "未" for row in rows)
+
+
 def test_launchd_test_report_keeps_hardware_unverified():
     report = read("docs/TEST_REPORT.md")
     section = report.split("## P4-3 launchd 雛形\n", 1)[1].split("\n## ", 1)[0]
