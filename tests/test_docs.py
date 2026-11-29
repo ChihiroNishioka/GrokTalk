@@ -159,5 +159,6 @@ def test_external_command_docs_define_process_cleanup_limits():
         section = doc.split(heading, 1)[1].split("\n## ", 1)[0]
         for phrase in ("既知の制限", "別セッション", "親が先に終了", "保証する範囲", "保証しない範囲"):
             assert phrase in section
-        for phrase in ("自分が作ったプロセスグループ", "別グループ", "個別 PID", "使い回し", "対象外"):
+        for phrase in ("監督", "自分の", "グループ", "別グループ", "個別 PID", "使い回し", "背景プロセス"):
             assert phrase in section
+        assert "waitid" not in section

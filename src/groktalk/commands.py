@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import select
-import signal
+import struct
 import subprocess
+import sys
 import time
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Literal
 
 from groktalk.errors import CommandError
 from groktalk.logs import log_event
+
+
+_SUPERVISOR = Path(__file__).resolve().with_name("_supervisor.py")
+_CLEANUP_SECONDS = 1
+_WriteResult = Literal["done", "epipe", "failed", "aborted"]
 
 
 _PublicCode = Literal["timeout", "cancelled", "too_long", "failed"]
@@ -38,7 +46,7 @@ class _InputPipe:
         self.fd: int | None = fd
         self.lock = Lock()
         self.closed = Event()
-        self.failed = False
+        self.result: _WriteResult = "aborted"
 
     def close(self) -> None:
         with self.lock:
@@ -51,7 +59,8 @@ class _InputPipe:
 @dataclass
 class _RunState:
     process: subprocess.Popen[bytes] | None = None
-    pgid: int | None = None
+    control: int | None = None
+    status: int | None = None
     stdin: _InputPipe | None = None
     stdout: int | None = None
     writer: Thread | None = None
@@ -86,11 +95,13 @@ def run_command(
         else:
             stdin = input or b""
             state.stdin_bytes = len(stdin)
+        completed = False
         try:
             _execute(state, argv, stdin, timeout, cancel_event, max_bytes)
+            completed = True
         finally:
-            writer_finished = _cleanup(state)
-        if not writer_finished or (state.stdin is not None and state.stdin.failed):
+            finished = _cleanup(state, completed)
+        if not finished:
             raise _Failure("failed")
         output = _finish_output(state, text_mode)
         code = None if state.returncode == 0 else "failed"
@@ -143,14 +154,6 @@ def _close_fd(fd: int) -> None:
         os.close(fd)
 
 
-def _close_pipes(state: _RunState) -> None:
-    if state.stdin is not None:
-        with suppress(Exception):
-            state.stdin.close()
-    if state.stdout is not None:
-        _close_fd(state.stdout)
-
-
 def _write_stdin(pipe: _InputPipe, data: bytes) -> None:
     try:
         pending = memoryview(data)
@@ -162,16 +165,44 @@ def _write_stdin(pipe: _InputPipe, data: bytes) -> None:
                     pending = pending[os.write(pipe.fd, pending):]
             except BlockingIOError:
                 pipe.closed.wait(0.01)
+        pipe.result = "done"
     except BrokenPipeError:
-        pass
+        pipe.result = "epipe"
     except OSError as exc:
-        if exc.errno != errno.EPIPE:
-            pipe.failed = True
-    except Exception:
-        pipe.failed = True
+        pipe.result = "epipe" if exc.errno == errno.EPIPE else "failed"
+    except BaseException:
+        pipe.result = "failed"
     finally:
         with suppress(Exception):
             pipe.close()
+
+
+def _poll_interval(deadline: float, cancel_event: Event | None) -> int:
+    if cancel_event is not None and cancel_event.is_set():
+        raise _Failure("cancelled")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _Failure("timeout")
+    return int(min(0.05, remaining) * 1000)
+
+
+def _send_spec(
+    fd: int,
+    argv: list[str] | tuple[str, ...],
+    deadline: float,
+    cancel_event: Event | None,
+) -> None:
+    spec = json.dumps({"argv": list(argv), "deadline": deadline + 2 * _CLEANUP_SECONDS}).encode("ascii")
+    pending = memoryview(struct.pack(">I", len(spec)) + spec)
+    os.set_blocking(fd, False)
+    poller = select.poll()
+    poller.register(fd, select.POLLOUT)
+    while pending:
+        if poller.poll(_poll_interval(deadline, cancel_event)):
+            try:
+                pending = pending[os.write(fd, pending):]
+            except BlockingIOError:
+                continue
 
 
 def _execute(
@@ -191,33 +222,47 @@ def _execute(
         stdout_read, stdout_write = os.pipe()
         state.stdout = stdout_read
         child_ends.callback(_close_fd, stdout_write)
-        process = subprocess.Popen(
-            list(argv), stdin=stdin_read, stdout=stdout_write,
-            stderr=subprocess.DEVNULL, shell=False, start_new_session=True,
+        control_read, control_write = os.pipe()
+        state.control = control_write
+        child_ends.callback(_close_fd, control_read)
+        status_read, status_write = os.pipe()
+        state.status = status_read
+        child_ends.callback(_close_fd, status_write)
+        state.process = subprocess.Popen(
+            [sys.executable, "-I", str(_SUPERVISOR), str(control_read), str(status_write)],
+            stdin=stdin_read, stdout=stdout_write, stderr=subprocess.DEVNULL,
+            shell=False, start_new_session=True, pass_fds=(control_read, status_write),
         )
-        state.process = process
-        state.pgid = process.pid  # start_new_session makes the child the group leader.
 
     deadline = time.monotonic() + timeout
     writer = Thread(target=_write_stdin, args=(pipe, stdin), daemon=True)
     writer.start()
     state.writer = writer
+    _send_spec(control_write, argv, deadline, cancel_event)
+
     poller = select.poll()
-    poller.register(stdout_read, select.POLLIN | select.POLLHUP | select.POLLERR)
+    for fd in (status_read, stdout_read):
+        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
     stdout_open = True
-    while True:
-        # Keep the pid reserved while a descendant may still hold stdout open.
-        if not stdout_open:
-            state.returncode = process.poll()
-            if state.returncode is not None:
-                return
-        if cancel_event is not None and cancel_event.is_set():
-            raise _Failure("cancelled")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise _Failure("timeout")
-        if poller.poll(int(min(0.05, remaining) * 1000)):
-            data = os.read(stdout_read, 4096)
+    command_started = False
+    returncode = None
+    while stdout_open or returncode is None:
+        for fd, _events in poller.poll(_poll_interval(deadline, cancel_event)):
+            if fd == status_read:
+                if not command_started:
+                    record = os.read(fd, 1)
+                    if record != b"S":
+                        raise _Failure("start_failed" if record == b"E" else "failed")
+                    command_started = True
+                else:
+                    record = os.read(fd, 5)
+                    if len(record) != 5 or record[:1] != b"X":
+                        raise _Failure("failed")
+                    returncode, = struct.unpack(">i", record[1:])
+                    poller.unregister(fd)
+                continue
+
+            data = os.read(fd, 4096)
             if data:
                 state.raw_total += len(data)
                 if max_bytes is not None and state.raw_total > max_bytes:
@@ -225,51 +270,35 @@ def _execute(
                 state.chunks.append(data)
             else:
                 stdout_open = False
-                poller.unregister(stdout_read)
+                poller.unregister(fd)
+    state.returncode = returncode
 
 
-def _cleanup(state: _RunState) -> bool:
-    # Closing our end wakes the writer even if a descendant still has stdin open.
-    _close_pipes(state)
+def _cleanup(state: _RunState, completed: bool) -> bool:
+    deadline = time.monotonic() + _CLEANUP_SECONDS
     writer = state.writer
-    deadline = time.monotonic() + 1
+    finished = False
     try:
-        if writer is None:
-            return True
-        writer.join(timeout=max(0, deadline - time.monotonic()))
-        return not writer.is_alive()
+        if completed and writer is not None and state.stdin is not None:
+            writer.join(timeout=max(0, deadline - time.monotonic()))
+            finished = not writer.is_alive() and state.stdin.result in {"done", "epipe"}
+        if finished and state.control is not None:
+            os.write(state.control, b"F")
+        return finished
     finally:
-        if state.process is not None and state.pgid is not None:
-            _terminate(state.process, state.pgid, deadline)
-
-
-def _child_is_unreaped(process: subprocess.Popen[bytes]) -> bool:
-    if process.returncode is not None:
-        return False
-    try:
-        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        return True
-    except ChildProcessError:
-        return False
-    except OSError as exc:
-        if exc.errno != errno.ENOSYS:
-            return False
-    except (AttributeError, NotImplementedError):
-        pass
-    return process.poll() is None
-
-
-def _terminate(process: subprocess.Popen[bytes], pgid: int, deadline: float) -> None:
-    with suppress(Exception):
-        # Leave an exited child unreaped until after signaling its group.
-        if not _child_is_unreaped(process):
-            return
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except Exception:
+        if state.control is not None:
+            _close_fd(state.control)
+        if state.stdin is not None:
             with suppress(Exception):
-                if _child_is_unreaped(process):
-                    os.kill(process.pid, signal.SIGKILL)
-                else:
-                    return
-        process.wait(timeout=max(0, deadline - time.monotonic()))
+                state.stdin.close()
+        for fd in (state.stdout, state.status):
+            if fd is not None:
+                _close_fd(fd)
+        try:
+            if not completed and writer is not None:
+                with suppress(Exception):
+                    writer.join(timeout=max(0, deadline - time.monotonic()))
+        finally:
+            if state.process is not None:
+                with suppress(Exception):
+                    state.process.wait(timeout=max(0, deadline - time.monotonic()))

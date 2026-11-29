@@ -87,24 +87,14 @@ Mac mini での実行は未です。
 | モックとコマンドアダプタ | 済 | 済 | 未 |
 | 実 GrokBot 接続 | 未 | 未 | 未 |
 
-実行日: 2026-11-29（JST）。main（#16・#17）をこのブランチへマージし、レビュー指摘を直した。 `uv run --python 3.10 pytest -q` と 3.13 は各 130 passed、skip 0。EOF 後の wait を直したあと、各 132 passed、skip 0。終了処理と受信の追加修正のあと、各 133 passed、skip 0。
+標準出力は 65536 バイトを超えた時点で受信を打ち切る。コマンドの argv は、監督の起動引数や状態パイプに含めず、制御パイプで渡す。公開例外の固定文と連鎖、ログの目印検査は従来どおり実行する。
 
-標準出力の上限 65536 バイトは、受信中に超えた時点で打ち切る。`command_end` ログの `kind` 引数は維持する。
+中断時に保証する範囲は監督と同じプロセスグループ。監督は自分のグループにシグナルを送り、親が先に終了して回収されたあとも孫を止める。GrokTalk 自身はシグナルを送らないため、個別 PID の使い回しで誤送信する経路がない。テストでは timeout、cancel、too_long、無関係な別セッションの生存、監督の回収を確認する。
 
-GrokBot 側は変更していない。実 GrokBot 接続と Mac mini での実機検証は未。EOF 修正後の手元確認: `bash scripts/check_pii.sh` は exit 0。ステージ済み gitleaks は no leaks found。
+既知の制限として、保証しない範囲には別グループや別セッションへ移ったコマンドとその子孫の停止が含まれる。標準出力を握った子孫が残っても呼び出しは timeout または cancel で戻る。正常完了後の背景プロセスは残る。応答しない監督の回収は期限内に試みる。
 
-stdout を閉じて動き続けるコマンドでも timeout と cancel が効く。中断時に `run_command()` が保証する範囲は、直接の子が未回収であると確認できた場合に、自分が作ったプロセスグループへの `killpg(SIGKILL)` を試みること。送信に失敗したときは、子がまだ未回収であることを再確認して `os.kill(SIGKILL)` を試みる。シグナルの送信後に `wait()` で直接の子を回収する。個別 PID の追跡を廃止したため、追跡した番号の使い回しによる誤送信は対象外。
+コマンドの終了と stdout の EOF のあと、stdin を閉じる前に書き込みスレッドを待つ。全量送信と `EPIPE` は許容する。送信未完了やその他の書き込み失敗は `failed` となる。中断時は元のエラーコードを返す。書き込みスレッドの `join()` と監督の `wait()` は1秒の締め切りを共有する。
 
-保証しない範囲は、別グループや別セッションへ移った孫の停止。親が先に終了した場合も、元のグループ外にいる孫は残り得る。これは既知の制限で、その孫が stdout を保持していても呼び出しは timeout で戻る。直接の子が回収されたあとも、バックグラウンドプロセスは残り得る。
+案 (f) と W の自動検証では `uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` が各191件成功し、skip は0件。検証環境は Linux。
 
-標準入力を閉じてから、書き込みスレッドの終了を `join()` で待つ。`join()` の直前に設定した1秒の締め切りを `wait()` と共有する。子が stdin を読まずに閉じた場合の `BrokenPipeError` と `EPIPE` は許容する。`EBADF` や `ECONNRESET` が発生した場合や、`join()` 後も書き込みスレッドが生きている場合は `failed` になる。中断時は元のエラーコードを返す。
-
-再設計後、`uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各182件成功、skip 0。レビュー指摘の修正後は各184件成功、skip 0。例外連鎖とログ、終了処理の障害、UTF-8 と改行、親の終了後に標準出力を保持する孫を確認した。実機検証は未。
-
-再設計後の手元確認: `bash scripts/check_pii.sh` は exit 0。ステージ済み gitleaks は no leaks found。実装コミット `4407b7d` の GitHub Actions は、[テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46222930873) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46222930861) が成功した。
-
-終了処理の対象をプロセスグループに絞ったあと、`uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各185件成功、skip 0。同じグループの孫の停止と別セッションの孫の生存、直接の子へのフォールバック、回収待ちに渡す残時間、標準入力の書き込み結果を確認した。実機検証は未。
-
-未回収の確認を入れてから合図を送る形にしたあと、`uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各199件成功、skip 0。回収済みの子には合図を送らないこと、join と wait が1秒の締め切りを共有すること、EPIPE 以外の書き込み失敗と join 後のスレッド生存が failed になることを確認した。実機検証は未。
-
-実装コミット `d18cce4` の GitHub Actions は、[テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46226474451) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46226474426) が成功した。同じコミットの pull_request も [テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46226478443) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46226478431) が成功した。
+GitHub Actions でこの差分を実行するのは未。実 GrokBot 接続と Mac mini の実機検証は未。

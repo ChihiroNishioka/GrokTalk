@@ -361,9 +361,13 @@ def test_timeout_hides_argv_if_wait_after_kill_expires(monkeypatch):
     original = subprocess.Popen.wait
     argv = (sys.executable, "-c", "import time; time.sleep(20)", ARGV_SENTINEL)
 
+    expired = Event()
+
     def wait_or_expire(self, timeout=None, *args, **kwargs):
-        if timeout is not None and tuple(self.args) == argv:
-            raise subprocess.TimeoutExpired(self.args, timeout)
+        if timeout is not None and self.args[1:2] == ["-I"]:
+            expired.set()
+            original(self, timeout=timeout, *args, **kwargs)
+            raise subprocess.TimeoutExpired(argv, timeout)
         return original(self, timeout=timeout, *args, **kwargs)
 
     monkeypatch.setattr(subprocess.Popen, "wait", wait_or_expire)
@@ -372,6 +376,7 @@ def test_timeout_hides_argv_if_wait_after_kill_expires(monkeypatch):
     formatted = "".join(traceback.format_exception(caught.value))
     assert ARGV_SENTINEL not in str(caught.value)
     assert ARGV_SENTINEL not in formatted
+    assert expired.is_set()
 
 
 @pytest.mark.parametrize("case", ["empty_argv", "invalid_question", "unexpected"])
