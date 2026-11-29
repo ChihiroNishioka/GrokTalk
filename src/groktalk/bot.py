@@ -1,22 +1,115 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import shutil
+from threading import Event, Lock
+
 from groktalk.commands import run_command
-from groktalk.errors import ConfigError
-from groktalk.types import BotReply
+from groktalk.errors import BotError, CommandError
+from groktalk.types import BotHealth, BotReply
 
 
-class MockBot:
+def _reply(text: str) -> BotReply:
+    answer = text.strip()
+    if not answer:
+        raise BotError("empty")
+    return BotReply(text=answer)
+
+
+class _CancellableBot:
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._active: set[Event] = set()
+
+    @contextmanager
+    def _request(self) -> Iterator[Event]:
+        event = Event()
+        with self._lock:
+            self._active.add(event)
+        try:
+            yield event
+        finally:
+            with self._lock:
+                self._active.remove(event)
+
+    def cancel(self) -> None:
+        with self._lock:
+            for event in self._active:
+                event.set()
+
+
+class MockBot(_CancellableBot):
+    def __init__(
+        self,
+        reply: str | None = None,
+        *,
+        delay: float = 0.0,
+        error: str | None = None,
+        healthy: bool = True,
+        timeout: float = 120.0,
+    ) -> None:
+        super().__init__()
+        self.calls = 0
+        self._reply = reply
+        self._delay = delay
+        self._error = error
+        self._healthy = healthy
+        self._timeout = timeout
+
     def ask(self, text: str) -> BotReply:
-        return BotReply(text=f"答え:{text}")
+        with self._request() as event:
+            with self._lock:
+                self.calls += 1
+            if event.wait(min(self._delay, self._timeout)):
+                raise BotError("cancelled")
+            if self._delay > self._timeout:
+                raise BotError("timeout")
+            if self._error is not None:
+                raise BotError(self._error)
+            return _reply(f"答え:{text}" if self._reply is None else self._reply)
+
+    def health(self) -> BotHealth:
+        return BotHealth(self._healthy, "ready" if self._healthy else "unhealthy")
 
 
-class CommandBot:
+class CommandBot(_CancellableBot):
     def __init__(self, argv: tuple[str, ...], timeout: float = 120.0) -> None:
+        super().__init__()
         self.argv = argv
         self.timeout = timeout
 
     def ask(self, text: str) -> BotReply:
-        output = run_command(self.argv, input=f"{text}\n", timeout=self.timeout)
+        with self._request() as event:
+            if not self.argv:
+                raise BotError("failed")
+            try:
+                question = (text.rstrip("\n") + "\n").encode("utf-8")
+                output = run_command(
+                    self.argv, input=question, timeout=self.timeout, cancel_event=event
+                )
+            except CommandError as exc:
+                raise BotError(exc.code) from None
+            except UnicodeEncodeError:
+                raise BotError("failed") from None
+
+            if len(output) > 65536:
+                raise BotError("too_long")
+            try:
+                answer = output.decode("utf-8")
+            except UnicodeDecodeError:
+                raise BotError("encoding") from None
+            return _reply(answer)
+
+    def health(self) -> BotHealth:
+        if not self.argv:
+            return BotHealth(False, "not_configured")
+        executable = self.argv[0]
         try:
-            answer = output.decode("utf-8").strip()
-        except UnicodeDecodeError as exc:
-            raise ConfigError("Bot command output must be UTF-8.") from exc
-        return BotReply(text=answer)
+            if os.path.isabs(executable):
+                ready = Path(executable).is_file() and os.access(executable, os.X_OK)
+            else:
+                ready = shutil.which(executable) is not None
+        except (OSError, ValueError):
+            ready = False
+        return BotHealth(ready, "ready" if ready else "not_executable")

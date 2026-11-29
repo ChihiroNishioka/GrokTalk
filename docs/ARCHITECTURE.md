@@ -24,6 +24,31 @@ Phase 0では `MockTransport`、`RawPcmCodec`、`MockStt`、`MockBot`、`MockTts
 
 `Transport` は接続、切断、イベント取得、音声送信を定義します。Phase 0の実装はモックのみです。`Codec` はチャンクを内部音声形式へ変換します。`Stt`、`Bot`、`Tts` はモックまたは外部コマンドで実装します。
 
+## Bot アダプタ
+
+### GrokTalk 内の Bot プロトコル
+
+| メソッド | 契約 |
+|---|---|
+| `ask(text)` | 前後の空白を除いた空でない `BotReply` を返します。失敗時は固定文と `code` を持つ `BotError` を送出します。 |
+| `health()` | `BotHealth(ok, reason)` を返します。理由は `ready`、`not_configured`、`not_executable`、`unhealthy` のいずれかです。外部コマンドの起動や例外の送出はありません。 |
+| `cancel()` | 進行中の要求の取り消しを指示します。繰り返し呼べます。待機中の要求がなければ無操作です。 |
+
+会話パイプラインは `ask()` を呼びます。`MockBot` は固定応答やエラーを再現でき、呼び出し回数を数えます。`CommandBot` は `GROKTALK_BOT_COMMAND` の JSON 配列を引数に使い、質問を UTF-8 と改行で標準入力に渡します。標準出力の上限は 65536 バイトです。標準エラーは破棄します。`GROKTALK_BOT_TIMEOUT` の既定値は 120 秒です。コマンドはシェルを介さず新しいセッションで起動し、タイムアウトと取り消しではプロセスグループを終了します。GrokBot との互換性は未確認です。
+
+### 将来の webhook
+
+GrokTalk 側の契約案です。GrokBot 側の形式は未確認です。GrokWatch からは要求ごとに応答を照合する考え方を参考にします。
+
+| 方向 | フィールド |
+|---|---|
+| 要求（GrokTalk → GrokBot） | `request_id: str`、`reply_token: str`、`text: str`、`timeout_s: number` |
+| 応答（GrokBot → GrokTalk） | `reply_token: str`、`status`（`ok` または `error`）、`text: str` |
+
+`reply_token` は要求ごとに `secrets.token_urlsafe(16)` 以上の強度で生成します。`hmac.compare_digest` で照合し、有効な応答を一度受理した時点か `timeout_s` の経過時点で無効にします。照合できない応答と期限切れの応答は破棄します。トークンはログ、エラー文、報告に出しません。
+
+待ち受けは `127.0.0.1` に限定する案で、ポートは未定です。`8765`、`8767`、`8443`、P4-3 の予約ポート `18731`、ラベル `com.grokwatch.*` は使いません。接続先の表記には `<webhook-url>` を使います。
+
 ## 依存の向き
 
 ```mermaid
