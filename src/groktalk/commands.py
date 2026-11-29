@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import select
 import signal
 import subprocess
@@ -37,6 +38,7 @@ class _InputPipe:
         self.fd: int | None = fd
         self.lock = Lock()
         self.closed = Event()
+        self.failed = False
 
     def close(self) -> None:
         with self.lock:
@@ -84,6 +86,8 @@ def run_command(
             stdin = input or b""
             state.stdin_bytes = len(stdin)
         _execute(state, argv, stdin, timeout, cancel_event, max_bytes)
+        if state.stdin is not None and state.stdin.failed:
+            raise _Failure("failed")
         output = _finish_output(state, text_mode)
         code = None if state.returncode == 0 else "failed"
     except Exception as exc:
@@ -159,7 +163,8 @@ def _write_stdin(pipe: _InputPipe, data: bytes) -> None:
             except BlockingIOError:
                 pipe.closed.wait(0.01)
     except Exception:
-        pass
+        if not pipe.closed.is_set():
+            pipe.failed = True
     finally:
         with suppress(Exception):
             pipe.close()
@@ -224,7 +229,30 @@ def _ps_command() -> str | None:
     return None
 
 
-def _descendants(root_pid: int, deadline: float) -> list[tuple[int, int]]:
+def _start_token(pid: int) -> str | None:
+    try:
+        body = Path(f"/proc/{pid}/stat").read_text()
+        return body.rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
+        pass
+    ps = _ps_command()
+    if ps is None:
+        return None
+    try:
+        completed = subprocess.run(
+            [ps, "-axo", "pid=,lstart="], capture_output=True, text=True,
+            check=False, timeout=0.2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in completed.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) == pid:
+            return parts[1]
+    return None
+
+
+def _descendants(root_pid: int, deadline: float) -> list[tuple[int, int, str]]:
     ps = _ps_command()
     if ps is None:
         return []
@@ -242,14 +270,17 @@ def _descendants(root_pid: int, deadline: float) -> list[tuple[int, int]]:
         with suppress(ValueError):
             pid, parent, group = map(int, line.split())
             children.setdefault(parent, []).append((pid, group))
-    found = []
+    found: list[tuple[int, int, str]] = []
     stack = [root_pid]
     seen = {root_pid}
     while stack and time.monotonic() < deadline:
         for pid, group in children.get(stack.pop(), ()):
             if pid not in seen:
                 seen.add(pid)
-                found.append((pid, group))
+                token = _start_token(pid)
+                if token is None:
+                    continue
+                found.append((pid, group, token))
                 stack.append(pid)
     return found
 
@@ -259,7 +290,7 @@ def _terminate(state: _RunState) -> None:
     process, pid = state.process, state.pid
     if process is not None and pid is not None:
         # Read parentage while the direct child can still identify detached descendants.
-        descendants: list[tuple[int, int]] = []
+        descendants: list[tuple[int, int, str]] = []
         with suppress(Exception):
             descendants = _descendants(pid, min(deadline, time.monotonic() + 0.25))
         group_killed = False
@@ -270,13 +301,13 @@ def _terminate(state: _RunState) -> None:
             if process.returncode is None:
                 with suppress(Exception):
                     os.kill(pid, signal.SIGKILL)
-        for descendant, group in descendants:
+        for descendant, group, token in descendants:
             if time.monotonic() >= deadline:
                 break
             if group_killed and group == pid:
                 continue
             with suppress(Exception):
-                if os.getpgid(descendant) == group:
+                if os.getpgid(descendant) == group and _start_token(descendant) == token:
                     os.kill(descendant, signal.SIGKILL)
     _close_pipes(state)
     if process is not None:

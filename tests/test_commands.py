@@ -343,10 +343,12 @@ def test_stdin_write_failure_does_not_reach_excepthook(monkeypatch, capsys):
     monkeypatch.setattr(os, "write", write)
     monkeypatch.setattr(subprocess, "Popen", spawn)
     monkeypatch.setattr(threading, "excepthook", unhandled.append)
-    assert run_command(argv, input=TEXT_SENTINEL, timeout=1) == b""
+    with pytest.raises(CommandError, match=r"^External command failed\.$") as caught:
+        run_command(argv, input=TEXT_SENTINEL, timeout=1)
     assert attempted.wait(1)
     assert not unhandled
     assert TEXT_SENTINEL not in capsys.readouterr().err
+    assert_safe_chain(caught.value, MESSAGES["failed"])
 
 
 @pytest.mark.parametrize("stdin,exit_code,payload,expected,status", [
@@ -527,3 +529,24 @@ def test_grandchild_keeps_stdout_after_parent_exits(tmp_path, status, detached):
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def test_terminate_does_not_signal_pid_if_start_token_changed(monkeypatch):
+    victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+    try:
+        from groktalk import commands as commands_mod
+
+        original = commands_mod._descendants
+
+        def fake_descendants(root_pid, deadline):
+            found = original(root_pid, deadline)
+            found.append((victim.pid, os.getpgid(victim.pid), "other-token"))
+            return found
+
+        monkeypatch.setattr(commands_mod, "_descendants", fake_descendants)
+        with pytest.raises(CommandError, match=r"^External command timed out\.$"):
+            run_command((sys.executable, "-c", "import time; time.sleep(20)"), input=None, timeout=0.2)
+        assert victim.poll() is None
+    finally:
+        victim.kill()
+        victim.wait(timeout=2)

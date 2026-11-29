@@ -1,6 +1,6 @@
 import time
 
-from groktalk.errors import CommandError, ConfigError, GrokTalkError, LinkError
+from groktalk.errors import BotError, CommandError, ConfigError, GrokTalkError, LinkError
 from groktalk.logs import log_event
 from groktalk.types import (
     AudioChunk,
@@ -90,7 +90,7 @@ def run_turn(link: Transport, codec: Codec, stt: Stt, bot: Bot, tts: Tts) -> Tur
         return finish(TurnResult(ok=True, transcript=transcript.text, reply=reply.text, timings=timings))
     except GrokTalkError as exc:
         timings.setdefault("capture", _elapsed(capture_start))
-        error_kinds = ((ConfigError, "config_error"), (CommandError, "command_error"), (LinkError, "link_error"))
+        error_kinds = ((ConfigError, "config_error"), (CommandError, "command_error"), (BotError, "command_error"), (LinkError, "link_error"))
         kind = next((kind for error_type, kind in error_kinds if isinstance(exc, error_type)), "unexpected")
         return finish(TurnResult(ok=False, error=str(exc), timings=timings), kind)
     except Exception:
