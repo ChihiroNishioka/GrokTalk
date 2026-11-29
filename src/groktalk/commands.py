@@ -100,8 +100,10 @@ def run_command(
             _execute(state, argv, stdin, timeout, cancel_event, max_bytes)
             completed = True
         finally:
-            finished = _cleanup(state, completed)
+            finished = _cleanup(state, completed, cancel_event)
         if not finished:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _Failure("cancelled")
             raise _Failure("failed")
         output = _finish_output(state, text_mode)
         code = None if state.returncode == 0 else "failed"
@@ -274,14 +276,26 @@ def _execute(
     state.returncode = returncode
 
 
-def _cleanup(state: _RunState, completed: bool) -> bool:
+def _cancelled(cancel_event: Event | None) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+def _cleanup(state: _RunState, completed: bool, cancel_event: Event | None) -> bool:
     deadline = time.monotonic() + _CLEANUP_SECONDS
     writer = state.writer
     finished = False
     try:
         if completed and writer is not None and state.stdin is not None:
-            writer.join(timeout=max(0, deadline - time.monotonic()))
-            finished = not writer.is_alive() and state.stdin.result in {"done", "epipe"}
+            while writer.is_alive() and time.monotonic() < deadline:
+                if _cancelled(cancel_event):
+                    break
+                writer.join(timeout=min(0.05, max(0, deadline - time.monotonic())))
+            writer.join(timeout=0)
+            finished = (
+                not writer.is_alive()
+                and state.stdin.result in {"done", "epipe"}
+                and not _cancelled(cancel_event)
+            )
         if finished and state.control is not None:
             os.write(state.control, b"F")
         return finished

@@ -95,6 +95,6 @@ Mac mini での実行は未です。
 
 コマンドの終了と stdout の EOF のあと、stdin を閉じる前に書き込みスレッドを待つ。全量送信と `EPIPE` は許容する。送信未完了やその他の書き込み失敗は `failed` となる。中断時は元のエラーコードを返す。書き込みスレッドの `join()` と監督の `wait()` は1秒の締め切りを共有する。
 
-案 (f) と W の自動検証では `uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` が各191件成功し、skip は0件。検証環境は Linux。
+案 (f) と W の自動検証では `uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` が各192件成功し、skip は0件。検証環境は Linux。
 
 実装コミット `61d1849` の GitHub Actions は、[テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46243104960) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46243104900) が成功した。同じコミットの pull_request も [テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46243109489) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46243109501) が成功した。実 GrokBot 接続と Mac mini の実機検証は未。

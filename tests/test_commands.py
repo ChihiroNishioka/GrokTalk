@@ -530,6 +530,35 @@ def test_unfinished_stdin_fails_when_grandchild_keeps_it_open():
     assert_safe_chain(caught.value, MESSAGES["failed"])
 
 
+def test_cancel_during_stdin_join_stops_same_group_grandchild(tmp_path, monkeypatch):
+    event = Event()
+    pid_file = tmp_path / "grandchild"
+    original_execute = commands._execute
+
+    def execute(*args, **kwargs):
+        result = original_execute(*args, **kwargs)
+        event.set()
+        return result
+
+    monkeypatch.setattr(commands, "_execute", execute)
+    argv = child_argv(
+        "import os, pathlib, time\n"
+        "if os.fork() == 0:\n"
+        "    os.close(0)\n"
+        "    os.close(1)\n"
+        f"    pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "    time.sleep(20)\n"
+        "    os._exit(0)\n"
+        "os.write(1, b'ok')"
+    )
+    with pytest.raises(CommandError) as caught:
+        run_command(argv, input=b"x" * 1048576, timeout=3, cancel_event=event)
+    assert caught.value.code == "cancelled"
+    assert_safe_chain(caught.value, MESSAGES["cancelled"])
+    assert wait_until_ready(pid_file)
+    assert_pid_disappears(int(pid_file.read_text()))
+
+
 @pytest.mark.parametrize("size", [16, 1048576])
 def test_command_reads_all_stdin(size):
     data = b"x" * size
