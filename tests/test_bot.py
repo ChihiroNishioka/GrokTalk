@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from threading import Event, Timer
 import time
@@ -341,3 +342,20 @@ def test_cancel_after_stdout_is_closed():
     with pytest.raises(CommandError, match=r"^External command was cancelled\.$"):
         run_command((sys.executable, "-c", code), input=None, timeout=8, cancel_event=event)
     assert time.monotonic() - started < 2
+
+
+def test_timeout_hides_argv_if_wait_after_kill_expires(monkeypatch):
+    original = subprocess.Popen.wait
+
+    def wait_or_expire(self, timeout=None, *args, **kwargs):
+        if timeout is not None:
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        return original(self, timeout=timeout, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait_or_expire)
+    argv = (sys.executable, "-c", "import time; time.sleep(20)", ARGV_SENTINEL)
+    with pytest.raises(CommandError, match=r"^External command timed out\.$") as caught:
+        run_command(argv, input=None, timeout=0.25)
+    formatted = "".join(traceback.format_exception(caught.value))
+    assert ARGV_SENTINEL not in str(caught.value)
+    assert ARGV_SENTINEL not in formatted

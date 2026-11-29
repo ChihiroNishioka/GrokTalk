@@ -114,9 +114,11 @@ def _communicate(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(process.args, timeout)
-        watch = [stdout] if stdout_open else []
-        ready, _, _ = select.select(watch, [], [], min(0.05, remaining))
-        if stdout_open and stdout in ready:
+        poller = select.poll()
+        if stdout_open:
+            poller.register(stdout, select.POLLIN | select.POLLHUP | select.POLLERR)
+        events = poller.poll(int(min(0.05, remaining) * 1000))
+        if stdout_open and events:
             data = os.read(stdout.fileno(), 4096)
             if not data:
                 stdout_open = False
@@ -132,10 +134,20 @@ def _communicate(
     return b"".join(chunks)
 
 
+def _ps_command() -> str | None:
+    for path in ("/bin/ps", "/usr/bin/ps"):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
 def _descendants(root_pid: int) -> list[int]:
+    ps = _ps_command()
+    if ps is None:
+        return [root_pid]
     try:
         completed = subprocess.run(
-            ["/usr/bin/ps", "-axo", "pid=,ppid="],
+            [ps, "-axo", "pid=,ppid="],
             capture_output=True,
             text=True,
             check=False,
@@ -181,5 +193,5 @@ def _kill_tree(process: subprocess.Popen) -> None:
         if stream is not None:
             with suppress(OSError):
                 stream.close()
-    with suppress(OSError):
+    with suppress(OSError, subprocess.TimeoutExpired):
         process.wait(timeout=1)
