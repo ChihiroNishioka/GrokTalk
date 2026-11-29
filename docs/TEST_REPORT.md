@@ -106,3 +106,5 @@ stdout を閉じて動き続けるコマンドでも timeout と cancel が効�
 終了処理の対象をプロセスグループに絞ったあと、`uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各185件成功、skip 0。同じグループの孫の停止と別セッションの孫の生存、直接の子へのフォールバック、回収待ちに渡す残時間、標準入力の書き込み結果を確認した。実機検証は未。
 
 未回収の確認を入れてから合図を送る形にしたあと、`uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各199件成功、skip 0。回収済みの子には合図を送らないこと、join と wait が1秒の締め切りを共有すること、EPIPE 以外の書き込み失敗と join 後のスレッド生存が failed になることを確認した。実機検証は未。
+
+実装コミット `d18cce4` の GitHub Actions は、[テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46226474451) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46226474426) が成功した。同じコミットの pull_request も [テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46226478443) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46226478431) が成功した。
