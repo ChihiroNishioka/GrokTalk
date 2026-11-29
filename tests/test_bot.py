@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 from threading import Event, Timer
@@ -303,8 +304,9 @@ def test_too_long_stops_a_running_command():
     assert time.monotonic() - started < 4
 
 
-def test_timeout_kills_grandchild_in_new_session(tmp_path):
+def test_timeout_leaves_grandchild_in_new_session(tmp_path):
     marker = tmp_path / "grandchild-pid"
+    heartbeat = tmp_path / "heartbeat"
     script = tmp_path / "spawn.py"
     script.write_text(
         "import os, time, pathlib, sys\n"
@@ -312,26 +314,29 @@ def test_timeout_kills_grandchild_in_new_session(tmp_path):
         "if child == 0:\n"
         "    os.setsid()\n"
         "    pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
-        "    time.sleep(20)\n"
+        "    until = time.monotonic() + 20\n"
+        "    while time.monotonic() < until:\n"
+        "        pathlib.Path(sys.argv[2]).touch()\n"
+        "        time.sleep(0.01)\n"
         "else:\n"
         "    os.waitpid(child, 0)\n"
     )
-    with pytest.raises(CommandError, match=r"^External command timed out\.$"):
-        run_command((sys.executable, str(script), str(marker)), input=None, timeout=0.5)
-    deadline = time.time() + 2
-    while time.time() < deadline and not marker.exists():
-        time.sleep(0.05)
-    assert marker.exists()
-    pid = int(marker.read_text())
-    gone = False
-    for _ in range(20):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            gone = True
-            break
-        time.sleep(0.1)
-    assert gone
+    # A heartbeat also distinguishes a running grandchild from a zombie.
+    argv = (sys.executable, str(script), str(marker), str(heartbeat))
+    try:
+        with pytest.raises(CommandError, match=r"^External command timed out\.$"):
+            run_command(argv, input=None, timeout=0.5)
+        before = heartbeat.stat().st_mtime_ns
+        deadline = time.monotonic() + 1
+        while heartbeat.stat().st_mtime_ns == before and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert heartbeat.stat().st_mtime_ns > before
+    finally:
+        if marker.exists():
+            try:
+                os.kill(int(marker.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_timeout_after_stdout_is_closed():

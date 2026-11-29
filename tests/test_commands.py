@@ -188,13 +188,12 @@ def test_command_error_boundary(status, command_logs, tmp_path):
 
 
 @pytest.mark.parametrize("status", ["timeout", "cancelled"])
-@pytest.mark.parametrize("fault", ["killpg_permission", "killpg_runtime", "kill", "ps", "close", "wait"])
+@pytest.mark.parametrize("fault", ["killpg_permission", "killpg_runtime", "kill", "close", "wait"])
 def test_cleanup_failures_preserve_command_error(monkeypatch, command_logs, status, fault):
     argv = child_argv("import time; time.sleep(20)")
     processes = []
     original_popen = subprocess.Popen
     original_kill = os.kill
-    original_run = subprocess.run
     original_close = os.close
     attempts = []
     event = Event()
@@ -221,13 +220,7 @@ def test_cleanup_failures_preserve_command_error(monkeypatch, command_logs, stat
         if processes and fault == "close":
             fail(OSError)
 
-    def run(*args, **kwargs):
-        if fault == "ps":
-            fail(Exception)
-        return original_run(*args, **kwargs)
-
     monkeypatch.setattr(subprocess, "Popen", spawn)
-    monkeypatch.setattr(subprocess, "run", run)
     if fault.startswith("killpg"):
         error = PermissionError if fault.endswith("permission") else RuntimeError
         monkeypatch.setattr(os, "killpg", lambda *_: fail(error))
@@ -320,8 +313,8 @@ def test_stdin_write_failure_does_not_reach_excepthook(monkeypatch, capsys):
     import threading
 
     attempted = Event()
+    joined = Event()
     unhandled = []
-    original_popen = subprocess.Popen
     argv = child_argv("import time; time.sleep(0.1)")
     original_write = os.write
 
@@ -334,21 +327,27 @@ def test_stdin_write_failure_does_not_reach_excepthook(monkeypatch, capsys):
             fail()
         return original_write(fd, data)
 
-    def spawn(args, *pos, **kwargs):
-        process = original_popen(args, *pos, **kwargs)
-        if tuple(args) == argv and process.stdin is not None:
-            monkeypatch.setattr(process.stdin, "write", fail)
-        return process
+    class Writer(Thread):
+        def join(self, timeout=None):
+            super().join(timeout)
+            if not self.is_alive():
+                joined.set()
 
     monkeypatch.setattr(os, "write", write)
-    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(commands, "Thread", Writer)
     monkeypatch.setattr(threading, "excepthook", unhandled.append)
     with pytest.raises(CommandError, match=r"^External command failed\.$") as caught:
         run_command(argv, input=TEXT_SENTINEL, timeout=1)
-    assert attempted.wait(1)
+    assert attempted.is_set()
+    assert joined.is_set()
     assert not unhandled
     assert TEXT_SENTINEL not in capsys.readouterr().err
     assert_safe_chain(caught.value, MESSAGES["failed"])
+
+
+def test_child_can_close_stdin_without_reading_and_return_output():
+    argv = child_argv("import os, time; os.close(0); time.sleep(0.1); print('ok')")
+    assert run_command(argv, input=b"x" * 1048576, timeout=2) == b"ok\n"
 
 
 @pytest.mark.parametrize("stdin,exit_code,payload,expected,status", [
@@ -531,22 +530,73 @@ def test_grandchild_keeps_stdout_after_parent_exits(tmp_path, status, detached):
                 pass
 
 
-def test_terminate_does_not_signal_pid_if_start_token_changed(monkeypatch):
-    victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+@pytest.mark.parametrize("group_signal_fails", [False, True])
+def test_terminate_signals_only_its_group_or_its_unreaped_child(monkeypatch, group_signal_fails):
+    argv = child_argv("import time; time.sleep(20)")
+    group_signals, pid_signals, scans, children = [], [], [], []
+    original_popen = subprocess.Popen
+    original_killpg, original_kill = os.killpg, os.kill
+
+    def spawn(*args, **kwargs):
+        child = original_popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    def killpg(pgid, sig):
+        group_signals.append((pgid, sig))
+        if group_signal_fails:
+            raise PermissionError
+        original_killpg(pgid, sig)
+
+    def kill(pid, sig):
+        pid_signals.append((pid, sig))
+        if pid == children[0].pid:
+            original_kill(pid, sig)
+
+    victim = original_popen(argv, start_new_session=True)
     try:
-        from groktalk import commands as commands_mod
-
-        original = commands_mod._descendants
-
-        def fake_descendants(root_pid, deadline):
-            found = original(root_pid, deadline)
-            found.append((victim.pid, os.getpgid(victim.pid), "other-token"))
-            return found
-
-        monkeypatch.setattr(commands_mod, "_descendants", fake_descendants)
-        with pytest.raises(CommandError, match=r"^External command timed out\.$"):
-            run_command((sys.executable, "-c", "import time; time.sleep(20)"), input=None, timeout=0.2)
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", spawn)
+            patch.setattr(subprocess, "run", lambda *args, **kwargs: scans.append(args))
+            patch.setattr(os, "killpg", killpg)
+            patch.setattr(os, "kill", kill)
+            with pytest.raises(CommandError, match=r"^External command timed out\.$"):
+                run_command(argv, input=None, timeout=0.2)
+        child, = children
+        assert group_signals == [(child.pid, signal.SIGKILL)]
+        assert pid_signals == ([(child.pid, signal.SIGKILL)] if group_signal_fails else [])
+        assert not scans
+        assert child.returncode == -signal.SIGKILL
         assert victim.poll() is None
     finally:
         victim.kill()
         victim.wait(timeout=2)
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=1)
+
+
+def test_terminate_wait_uses_remaining_time_and_returns_near_one_second(monkeypatch):
+    waits = []
+
+    class Child:
+        pid = 42
+        returncode = None
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            if timeout is not None:
+                time.sleep(timeout)
+                raise subprocess.TimeoutExpired([], timeout)
+
+    monkeypatch.setattr(os, "killpg", lambda *_: time.sleep(0.05))
+    monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("Unexpected PID signal"))
+    child = Child()
+    state = commands._RunState(process=child, pgid=child.pid)
+    started = time.monotonic()
+    commands._terminate(state)
+    elapsed = time.monotonic() - started
+    assert len(waits) == 1
+    assert 0 < waits[0] <= 0.95
+    assert elapsed < 1.15

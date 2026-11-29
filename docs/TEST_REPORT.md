@@ -93,8 +93,12 @@ Mac mini での実行は未です。
 
 GrokBot 側は変更していない。実 GrokBot 接続と Mac mini での実機検証は未。EOF 修正後の手元確認: `bash scripts/check_pii.sh` は exit 0。ステージ済み gitleaks は no leaks found。
 
-stdout を閉じて動き続けるコマンドでも timeout と cancel が効く。GREEN 4 が保証する範囲は、直接の子、同じプロセスグループ、終了処理中に子からたどれて確認できた子孫。保証しない範囲には、親が先に終了し、別セッションの孫が init や launchd に引き取られる既知の制限が含まれる。その孫が stdout を保持していても、呼び出しは timeout で戻る。
+stdout を閉じて動き続けるコマンドでも timeout と cancel が効く。中断時に GREEN 4 が保証する範囲は、自分が作ったプロセスグループへの `killpg(SIGKILL)` の送信。送信に失敗したときは、未回収の直接の子だけに `os.kill(SIGKILL)` を試みる。個別 PID の追跡を廃止したため、追跡した番号の使い回しによる誤送信は対象外。
+
+保証しない範囲は、別グループや別セッションへ移った孫の停止。孫が元のグループ外にいると、親の生存中でも、親が先に終了した場合でも残ることが既知の制限。その孫が stdout を保持していても、呼び出しは timeout で戻る。
 
 再設計後、`uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各182件成功、skip 0。レビュー指摘の修正後は各184件成功、skip 0。例外連鎖とログ、終了処理の障害、UTF-8 と改行、親の終了後に標準出力を保持する孫を確認した。実機検証は未。
 
 再設計後の手元確認: `bash scripts/check_pii.sh` は exit 0。ステージ済み gitleaks は no leaks found。実装コミット `4407b7d` の GitHub Actions は、[テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46222930873) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46222930861) が成功した。
+
+終了処理の対象をプロセスグループに絞ったあと、`uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各185件成功、skip 0。同じグループの孫の停止と別セッションの孫の生存、直接の子へのフォールバック、回収待ちに渡す残時間、標準入力の書き込み結果を確認した。実機検証は未。

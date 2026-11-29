@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import errno
 import os
-from pathlib import Path
 import select
 import signal
 import subprocess
@@ -51,7 +51,7 @@ class _InputPipe:
 @dataclass
 class _RunState:
     process: subprocess.Popen[bytes] | None = None
-    pid: int | None = None
+    pgid: int | None = None
     stdin: _InputPipe | None = None
     stdout: int | None = None
     stdin_bytes: int = 0
@@ -162,9 +162,13 @@ def _write_stdin(pipe: _InputPipe, data: bytes) -> None:
                     pending = pending[os.write(pipe.fd, pending):]
             except BlockingIOError:
                 pipe.closed.wait(0.01)
-    except Exception:
-        if not pipe.closed.is_set():
+    except BrokenPipeError:
+        pass
+    except OSError as exc:
+        if exc.errno not in {errno.EPIPE, errno.ECONNRESET, errno.EBADF}:
             pipe.failed = True
+    except Exception:
+        pipe.failed = True
     finally:
         with suppress(Exception):
             pipe.close()
@@ -192,123 +196,52 @@ def _execute(
             stderr=subprocess.DEVNULL, shell=False, start_new_session=True,
         )
         state.process = process
-        state.pid = process.pid  # start_new_session makes this the pgid as well.
+        state.pgid = process.pid  # start_new_session makes the child the group leader.
 
     deadline = time.monotonic() + timeout
-    Thread(target=_write_stdin, args=(pipe, stdin), daemon=True).start()
-    poller = select.poll()
-    poller.register(stdout_read, select.POLLIN | select.POLLHUP | select.POLLERR)
-    stdout_open = True
-    while True:
-        # Keep the pid reserved while a descendant may still hold stdout open.
-        if not stdout_open:
-            state.returncode = process.poll()
-            if state.returncode is not None:
-                return
-        if cancel_event is not None and cancel_event.is_set():
-            raise _Failure("cancelled")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise _Failure("timeout")
-        if poller.poll(int(min(0.05, remaining) * 1000)):
-            data = os.read(stdout_read, 4096)
-            if data:
-                state.raw_total += len(data)
-                if max_bytes is not None and state.raw_total > max_bytes:
-                    raise _Failure("too_long")
-                state.chunks.append(data)
-            else:
-                stdout_open = False
-                poller.unregister(stdout_read)
-
-
-def _ps_command() -> str | None:
-    for path in ("/bin/ps", "/usr/bin/ps"):
-        if os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-    return None
-
-
-def _start_token(pid: int) -> str | None:
+    writer = Thread(target=_write_stdin, args=(pipe, stdin), daemon=True)
+    writer.start()
     try:
-        body = Path(f"/proc/{pid}/stat").read_text()
-        return body.rsplit(")", 1)[1].split()[19]
-    except (OSError, IndexError, ValueError):
-        pass
-    ps = _ps_command()
-    if ps is None:
-        return None
-    try:
-        completed = subprocess.run(
-            [ps, "-axo", "pid=,lstart="], capture_output=True, text=True,
-            check=False, timeout=0.2,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    for line in completed.stdout.splitlines():
-        parts = line.split(None, 1)
-        if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) == pid:
-            return parts[1]
-    return None
-
-
-def _descendants(root_pid: int, deadline: float) -> list[tuple[int, int, str]]:
-    ps = _ps_command()
-    if ps is None:
-        return []
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return []
-    completed = subprocess.run(
-        [ps, "-axo", "pid=,ppid=,pgid="], capture_output=True, check=True,
-        timeout=remaining,
-    )
-    children: dict[int, list[tuple[int, int]]] = {}
-    for line in completed.stdout.splitlines():
-        if time.monotonic() >= deadline:
-            return []
-        with suppress(ValueError):
-            pid, parent, group = map(int, line.split())
-            children.setdefault(parent, []).append((pid, group))
-    found: list[tuple[int, int, str]] = []
-    stack = [root_pid]
-    seen = {root_pid}
-    while stack and time.monotonic() < deadline:
-        for pid, group in children.get(stack.pop(), ()):
-            if pid not in seen:
-                seen.add(pid)
-                token = _start_token(pid)
-                if token is None:
-                    continue
-                found.append((pid, group, token))
-                stack.append(pid)
-    return found
+        poller = select.poll()
+        poller.register(stdout_read, select.POLLIN | select.POLLHUP | select.POLLERR)
+        stdout_open = True
+        while True:
+            # Keep the pid reserved while a descendant may still hold stdout open.
+            if not stdout_open:
+                state.returncode = process.poll()
+                if state.returncode is not None:
+                    return
+            if cancel_event is not None and cancel_event.is_set():
+                raise _Failure("cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _Failure("timeout")
+            if poller.poll(int(min(0.05, remaining) * 1000)):
+                data = os.read(stdout_read, 4096)
+                if data:
+                    state.raw_total += len(data)
+                    if max_bytes is not None and state.raw_total > max_bytes:
+                        raise _Failure("too_long")
+                    state.chunks.append(data)
+                else:
+                    stdout_open = False
+                    poller.unregister(stdout_read)
+    finally:
+        # Closing our end also wakes the writer if a descendant still has stdin open.
+        pipe.close()
+        writer.join(timeout=1)
 
 
 def _terminate(state: _RunState) -> None:
     deadline = time.monotonic() + 1
-    process, pid = state.process, state.pid
-    if process is not None and pid is not None:
-        # Read parentage while the direct child can still identify detached descendants.
-        descendants: list[tuple[int, int, str]] = []
-        with suppress(Exception):
-            descendants = _descendants(pid, min(deadline, time.monotonic() + 0.25))
-        group_killed = False
+    process, pgid = state.process, state.pgid
+    if process is not None and pgid is not None and process.returncode is None:
         try:
-            os.killpg(pid, signal.SIGKILL)
-            group_killed = True
+            os.killpg(pgid, signal.SIGKILL)
         except Exception:
             if process.returncode is None:
                 with suppress(Exception):
-                    os.kill(pid, signal.SIGKILL)
-        for descendant, group, token in descendants:
-            if time.monotonic() >= deadline:
-                break
-            if group_killed and group == pid:
-                continue
-            with suppress(Exception):
-                if os.getpgid(descendant) == group and _start_token(descendant) == token:
-                    os.kill(descendant, signal.SIGKILL)
+                    os.kill(process.pid, signal.SIGKILL)
     _close_pipes(state)
     if process is not None:
         with suppress(Exception):
