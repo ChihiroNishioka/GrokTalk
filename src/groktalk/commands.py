@@ -46,6 +46,9 @@ def run_command(
             raise CommandError("External command failed.")
         status = "ok"
         return output_bytes
+    except UnicodeEncodeError:
+        status = "failed"
+        raise CommandError("External command text must be UTF-8.") from None
     except subprocess.TimeoutExpired:
         status = "timeout"
         if process is not None:
@@ -61,9 +64,6 @@ def run_command(
         if process is not None:
             _kill_tree(process)
         raise CommandError("External command could not start.") from None
-    except UnicodeEncodeError:
-        status = "failed"
-        raise CommandError("External command text must be UTF-8.") from None
     finally:
         stdin_bytes = input.encode("utf-8", errors="replace") if isinstance(input, str) else input
         log_event(
@@ -107,45 +107,41 @@ def _communicate(
     if stdout is None:
         raise CommandError("External command could not start.")
 
+    stdout_open = True
     while True:
         if cancel_event is not None and cancel_event.is_set():
             raise CommandError("External command was cancelled.", code="cancelled")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(process.args, timeout)
-        ready, _, _ = select.select([stdout], [], [], min(0.05, remaining))
-        if ready:
+        watch = [stdout] if stdout_open else []
+        ready, _, _ = select.select(watch, [], [], min(0.05, remaining))
+        if stdout_open and stdout in ready:
             data = os.read(stdout.fileno(), 4096)
             if not data:
-                break
-            total += len(data)
-            if max_bytes is not None and total > max_bytes:
-                raise CommandError("External command output is too long.", code="too_long")
-            chunks.append(data)
-            continue
-        if process.poll() is not None:
-            leftover = stdout.read()
-            if leftover:
-                total += len(leftover)
+                stdout_open = False
+            else:
+                total += len(data)
                 if max_bytes is not None and total > max_bytes:
                     raise CommandError("External command output is too long.", code="too_long")
-                chunks.append(leftover)
+                chunks.append(data)
+        if process.poll() is not None and not stdout_open:
             break
 
-    returncode = process.wait()
-    process.returncode = returncode
+    process.returncode = process.poll()
     return b"".join(chunks)
 
 
 def _descendants(root_pid: int) -> list[int]:
     try:
         completed = subprocess.run(
-            ["ps", "-axo", "pid=,ppid="],
+            ["/usr/bin/ps", "-axo", "pid=,ppid="],
             capture_output=True,
             text=True,
             check=False,
+            timeout=2,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return [root_pid]
     children: dict[int, list[int]] = {}
     for line in completed.stdout.splitlines():

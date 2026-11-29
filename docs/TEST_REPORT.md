@@ -87,8 +87,10 @@ Mac mini での実行は未です。
 | モックとコマンドアダプタ | 済 | 済 | 未 |
 | 実 GrokBot 接続 | 未 | 未 | 未 |
 
-実行日: 2026-11-29（JST）。main（#16・#17）をこのブランチへマージし、レビュー指摘を直した。 `uv run --python 3.10 pytest -q` と 3.13 は各 130 passed、skip 0。
+実行日: 2026-11-29（JST）。main（#16・#17）をこのブランチへマージし、レビュー指摘を直した。 `uv run --python 3.10 pytest -q` と 3.13 は各 130 passed、skip 0。EOF 後の wait を直したあと、各 132 passed、skip 0。
 
 標準出力の上限 65536 バイトは、受信中に超えた時点で打ち切る。`command_end` ログの `kind` 引数は維持する。
 
-GrokBot 側は変更していない。実 GrokBot 接続と Mac mini での実機検証は未。`bash scripts/check_pii.sh` と gitleaks のステージ検査は、コミット前に確認する。
+GrokBot 側は変更していない。実 GrokBot 接続と Mac mini での実機検証は未。EOF 修正後の手元確認: `bash scripts/check_pii.sh` は exit 0。ステージ済み gitleaks は no leaks found。
+
+再レビュー（2026-11-29 JST）のあと、stdout を閉じて動き続けるコマンドでも timeout と cancel が効くようにした。 親が先に終了して別セッションの孫だけが残るケースは、同じ指摘が2回出たため、この周回では追わない。

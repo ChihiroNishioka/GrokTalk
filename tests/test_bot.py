@@ -323,3 +323,21 @@ def test_timeout_kills_grandchild_in_new_session(tmp_path):
             break
         time.sleep(0.1)
     assert gone
+
+
+def test_timeout_after_stdout_is_closed():
+    code = "import os, time; os.close(1); time.sleep(20)"
+    started = time.monotonic()
+    with pytest.raises(CommandError, match=r"^External command timed out\.$"):
+        run_command((sys.executable, "-c", code), input=None, timeout=0.3)
+    assert time.monotonic() - started < 2
+
+
+def test_cancel_after_stdout_is_closed():
+    code = "import os, time; os.close(1); time.sleep(20)"
+    event = Event()
+    Timer(0.15, event.set).start()
+    started = time.monotonic()
+    with pytest.raises(CommandError, match=r"^External command was cancelled\.$"):
+        run_command((sys.executable, "-c", code), input=None, timeout=8, cancel_event=event)
+    assert time.monotonic() - started < 2
