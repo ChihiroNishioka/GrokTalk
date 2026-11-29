@@ -97,4 +97,4 @@ Mac mini での実行は未です。
 
 案 (f) と W の自動検証では `uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` が各191件成功し、skip は0件。検証環境は Linux。
 
-GitHub Actions でこの差分を実行するのは未。実 GrokBot 接続と Mac mini の実機検証は未。
+実装コミット `61d1849` の GitHub Actions は、[テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46243104960) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46243104900) が成功した。同じコミットの pull_request も [テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46243109489) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46243109501) が成功した。実 GrokBot 接続と Mac mini の実機検証は未。
