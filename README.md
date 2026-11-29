@@ -54,6 +54,10 @@ bash scripts/check_pii.sh
 
 コミット前に gitleaks のステージ済み検査も実行します。個人語は `.pii-denylist` に1行ずつ書きます。このファイルは gitignore 対象です。
 
+## macOS の launchd
+
+配置と削除の手順は [launchd 雛形の使い方](deploy/macos/README.md) を参照してください。
+
 ## 実機検証
 
 実機試験の手順は [ROADMAPの実機検証手順](docs/ROADMAP.md#実機検証の手順) を参照してください。キャプチャや録音には会話や映像が含まれる場合があります。短いテスト音声を使い、キャプチャと録音をリポジトリへ追加しないでください。無線機の法令適合性と第三者ライセンスを確認してください。

@@ -25,6 +25,15 @@ CI: 未実行（repo 未作成）。`.git` が読み取り専用のため、元�
 
 再確認（同じ日、最初のコミット前）: `uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各48 passed、skip 0。`bash scripts/check_pii.sh` は exit 0。`gitleaks git --pre-commit --staged` と、追跡ファイルだけを展開した一時ディレクトリでの `gitleaks dir` は no leaks found。作業ツリー直下の `gitleaks dir .` は `.venv` を走査して検出するため使わない。`.gitignore` に `.venv/`、`__pycache__/`、`.pytest_cache/`、`*.pyc` を入れた。
 
+### P4-3 の実行記録
+
+2026-11-29 に Linux で実行しました。Mac mini での実行は未です。
+
+| コマンド | 結果 |
+|---|---|
+| `uv run --python 3.10 pytest -q` | exit 0、66 passed、skip 0 |
+| `uv run --python 3.13 pytest -q` | exit 0、66 passed、skip 0 |
+
 ## 完成条件
 
 | 完成条件 | 実装済み | テスト済み | 実機検証済み |
@@ -55,3 +64,18 @@ macOS では既定で `~/Library/Logs/GrokTalk/groktalk.log` に書きます。
 ログには処理結果、文字数、バイト数、処理時間を記録します。会話本文、引数、外部コマンドの出力、例外メッセージは記録しません。
 ファイルは約 1 MiB でローテーションし、直近の 5 世代を保存します。
 macOS の保存先は `platform="darwin"` を渡す自動テストで確認します。実機の `~/Library/Logs` への書き込みは未検証です。
+
+## P4-3 launchd 雛形
+
+| 項目 | 実装済み | テスト済み | 実機検証済み |
+|---|---|---|---|
+| plist テンプレート | 済 | 済 | 未 |
+| install/uninstall/status | 済 | 済 | 未 |
+| launchctl 呼び出し | 済 | 済（代替コマンド） | 未 |
+| ポート予約 | 済 | 済 | 未 |
+
+Mac mini での実行は未です。
+
+レビュー指摘への対応: 未照会の launchd 状態は `unknown` と表示する。uninstall 後に空の `Library/LaunchAgents/` とその親が残ることがある。bash 3.2 の実機動作は未確認。check_pii と gitleaks のステージ検査は検出なし（手元）。
+
+#16 を main へ入れたあと、このブランチへ main をマージした（2026-11-29 JST）。衝突は TEST_REPORT と test_docs.py。両方の節と検査を残した。`uv run --python 3.10 pytest -q` と 3.13 は各 94 passed、skip 0。
