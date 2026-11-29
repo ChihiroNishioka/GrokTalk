@@ -33,7 +33,7 @@ config=absent
 [[ ! -d $library/Logs/GrokTalk ]] || logs=present
 [[ ! -f $library/Application\ Support/GrokTalk/agent.env ]] || config=present
 
-launchd='not loaded'
+launchd='unknown'
 if ! system=$(uname -s); then
     printf '%s\n' 'OS の確認に失敗しました。' >&3
     exit 1
@@ -48,6 +48,8 @@ elif "$apply" && ! "$dry_run" && "$use_launchctl"; then
     query=(launchctl print "gui/$uid/$label")
     if "${query[@]}" >/dev/null; then
         launchd=loaded
+    else
+        launchd='not loaded'
     fi
 fi
 

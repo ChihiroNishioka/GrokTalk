@@ -58,3 +58,5 @@ CI: 未実行（repo 未作成）。`.git` が読み取り専用のため、元�
 | ポート予約 | 済 | 済 | 未 |
 
 Mac mini での実行は未です。
+
+レビュー指摘への対応: 未照会の launchd 状態は `unknown` と表示する。uninstall 後に空の `Library/LaunchAgents/` とその親が残ることがある。bash 3.2 の実機動作は未確認。check_pii と gitleaks のステージ検査は検出なし（手元）。

@@ -163,10 +163,12 @@ def test_apply_is_repeatable_and_round_trip_preserves_home(env, home, logs_alrea
 
     assert run(env, "uninstall.sh", *args).returncode == 0
     after = snapshot(home)
-    after.pop(Path("Library/LaunchAgents"))
-    if not logs_already_exist:
-        after.pop(Path("Library"))
+    # install が作った空の LaunchAgents/ は残ってよい。そのときだけ親の空の Library/ も残る。
+    after.pop(Path("Library/LaunchAgents"), None)
+    if Path("Library") not in before:
+        after.pop(Path("Library"), None)
     assert after == before
+    assert (home / "Library/LaunchAgents").is_dir()
     result = run(env, "uninstall.sh", *args)
     assert result.returncode == 0
     assert b"nothing to remove" in result.stdout
@@ -225,6 +227,8 @@ def test_darwin_calls_launchctl_in_order_and_hides_its_output(env, home, stub_bi
     assert calls.read_text().splitlines() == expected
     assert run(env, "status.sh", "--apply", "--no-launchctl").returncode == 0
     assert calls.read_text().splitlines() == expected
+    unread = run(env, "status.sh", "--no-launchctl")
+    assert unread.stdout.splitlines()[-1] == b"launchd: unknown"
     status = run({**env, "PRINT_EXIT": "1"}, "status.sh", "--apply")
     assert status.stdout.splitlines()[-1] == b"launchd: not loaded"
     assert run(env, "uninstall.sh", "--apply").returncode == 0
