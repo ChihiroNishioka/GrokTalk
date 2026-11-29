@@ -24,7 +24,7 @@ class CommandStt:
         with tempfile.TemporaryDirectory() as directory:
             wav_path = Path(directory) / "input.wav"
             write_wav(wav_path, clip)
-            output = run_command(self.argv, input=f"{wav_path}\n", timeout=self.timeout)
+            output = run_command(self.argv, input=f"{wav_path}\n", timeout=self.timeout, kind="stt")
         try:
             text = output.decode("utf-8").strip()
         except UnicodeDecodeError as exc:

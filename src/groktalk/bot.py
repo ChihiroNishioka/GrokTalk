@@ -14,7 +14,7 @@ class CommandBot:
         self.timeout = timeout
 
     def ask(self, text: str) -> BotReply:
-        output = run_command(self.argv, input=f"{text}\n", timeout=self.timeout)
+        output = run_command(self.argv, input=f"{text}\n", timeout=self.timeout, kind="bot")
         try:
             answer = output.decode("utf-8").strip()
         except UnicodeDecodeError as exc:

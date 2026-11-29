@@ -7,9 +7,9 @@
 | コマンド | 結果 |
 |---|---|
 | `uv sync --locked --python 3.10`、`uv run --python 3.10 python --version` | exit 0、Python 3.10.22 |
-| `uv run --python 3.10 pytest -q` | exit 0、48 passed、skip 0 |
+| `uv run --python 3.10 pytest -q` | exit 0、76 passed、skip 0（P4-2） |
 | `uv sync --locked --python 3.13`、`uv run --python 3.13 python --version` | exit 0、Python 3.13.5 |
-| `uv run --python 3.13 pytest -q` | exit 0、48 passed、skip 0 |
+| `uv run --python 3.13 pytest -q` | exit 0、76 passed、skip 0（P4-2） |
 | `bash scripts/check_pii.sh` | exit 0。検査用Git indexの追跡blobとパスを検査しました。 |
 | `gitleaks dir . --config .gitleaks.toml --redact` | exit 0、`git ls-files` のindex内容だけを一時ディレクトリに置いて実行、no leaks found。 |
 | `gitleaks git --config .gitleaks.toml --pre-commit --staged --redact` | exit 0、0 commits scanned、no leaks found。 |
@@ -38,3 +38,20 @@ CI: 未実行（repo 未作成）。`.git` が読み取り専用のため、元�
 | 一往復 | 未 | 未 | 未 |
 
 実機検証はすべて未です。
+
+## P4-2 ログ
+
+| 項目 | 実装済み | テスト済み | 実機検証済み |
+|---|---|---|---|
+| 本文を出さないログ | 済 | 済 | 未 |
+| ローテーション | 済 | 済 | 未 |
+| ログ先（macOS） | 済 | 済 | 未 |
+| CLI・パイプライン接続 | 済 | 済 | 未 |
+
+macOS では既定で `~/Library/Logs/GrokTalk/groktalk.log` に書きます。
+`GROKTALK_LOG_DIR` に絶対パスを指定すると保存先が変わります。空文字で無効にできます。
+相対パスや書き込み失敗では、stderr に固定文を一度出して会話を続けます。macOS 以外では未設定時のファイルログは無効です。
+
+ログには処理結果、文字数、バイト数、処理時間を記録します。会話本文、引数、外部コマンドの出力、例外メッセージは記録しません。
+ファイルは約 1 MiB でローテーションし、直近の 5 世代を保存します。
+macOS の保存先は `platform="darwin"` を渡す自動テストで確認します。実機の `~/Library/Logs` への書き込みは未検証です。
