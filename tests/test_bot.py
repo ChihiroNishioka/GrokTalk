@@ -1,4 +1,5 @@
 import ast
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import traceback
 
 import pytest
 
+from groktalk import bot as bot_module
 from groktalk.audio import write_wav
 from groktalk.bot import CommandBot, MockBot
 from groktalk.cli import main
@@ -22,6 +24,7 @@ from groktalk.pipeline import run_turn
 from groktalk.stt import MockStt
 from groktalk.tts import MockTts
 from groktalk.types import AudioClip, BotHealth
+from test_commands import assert_command_log, assert_safe_chain, command_logs
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -184,13 +187,13 @@ CASES = [
     ("empty", {"reply": ""}, "print('  ')", "Bot returned no reply."),
     ("failed", {"error": "failed"}, f"print({REPLY_SENTINEL!r}); raise SystemExit(3)", "Bot command failed."),
     ("cancelled", {"delay": 5}, "import time; time.sleep(20)", "Bot request was cancelled."),
-    ("encoding", {"error": "encoding"}, "sys.stdout.buffer.write(b'\\xff')", "Bot output must be UTF-8."),
+    ("encoding", {"error": "encoding"}, f"sys.stdout.buffer.write({REPLY_SENTINEL.encode()!r} + b'\\xff')", "Bot output must be UTF-8."),
 ]
 
 
 @pytest.mark.parametrize("code,mock_options,child_code,message", CASES)
 @pytest.mark.parametrize("adapter", ["mock", "command"])
-def test_adapters_report_same_safe_errors(code, mock_options, child_code, message, adapter):
+def test_adapters_report_same_safe_errors(code, mock_options, child_code, message, adapter, command_logs):
     child_code = f"import sys; print({STDERR_SENTINEL!r}, file=sys.stderr); {child_code}"
     bot = (
         MockBot(**mock_options)
@@ -213,8 +216,13 @@ def test_adapters_report_same_safe_errors(code, mock_options, child_code, messag
     formatted = "".join(traceback.format_exception(raised.value))
     for sentinel in (ARGV_SENTINEL, TEXT_SENTINEL, REPLY_SENTINEL, STDERR_SENTINEL):
         assert sentinel not in formatted
-    if code == "cancelled" and adapter == "mock":
-        assert bot.calls == 1
+    assert_safe_chain(raised.value, message)
+    if adapter == "mock":
+        assert not command_logs.read_text()
+        if code == "cancelled":
+            assert bot.calls == 1
+    else:
+        assert_command_log(command_logs, "ok" if code in {"empty", "encoding"} else code)
 
 
 @pytest.mark.parametrize("executable", ["missing", "bad\x00argument"])
@@ -346,16 +354,82 @@ def test_cancel_after_stdout_is_closed():
 
 def test_timeout_hides_argv_if_wait_after_kill_expires(monkeypatch):
     original = subprocess.Popen.wait
+    argv = (sys.executable, "-c", "import time; time.sleep(20)", ARGV_SENTINEL)
 
     def wait_or_expire(self, timeout=None, *args, **kwargs):
-        if timeout is not None:
+        if timeout is not None and tuple(self.args) == argv:
             raise subprocess.TimeoutExpired(self.args, timeout)
         return original(self, timeout=timeout, *args, **kwargs)
 
     monkeypatch.setattr(subprocess.Popen, "wait", wait_or_expire)
-    argv = (sys.executable, "-c", "import time; time.sleep(20)", ARGV_SENTINEL)
     with pytest.raises(CommandError, match=r"^External command timed out\.$") as caught:
         run_command(argv, input=None, timeout=0.25)
     formatted = "".join(traceback.format_exception(caught.value))
     assert ARGV_SENTINEL not in str(caught.value)
     assert ARGV_SENTINEL not in formatted
+
+
+@pytest.mark.parametrize("case", ["empty_argv", "invalid_question", "unexpected"])
+def test_command_bot_failures_before_command_log(case, monkeypatch, command_logs):
+    question = TEXT_SENTINEL
+    bot = command_bot("print('unused')")
+    if case == "empty_argv":
+        bot = CommandBot(())
+    if case == "invalid_question":
+        question += "\ud800"
+    if case == "unexpected":
+        def fail(*args, **kwargs):
+            raise RuntimeError(TEXT_SENTINEL)
+
+        monkeypatch.setattr(bot_module, "run_command", fail)
+    with pytest.raises(BotError) as caught:
+        bot.ask(question)
+    assert caught.value.code == "failed"
+    assert_safe_chain(caught.value, "Bot command failed.")
+    assert not command_logs.read_text()
+
+
+@pytest.mark.parametrize("stage", ["enter", "exit", "interrupt"])
+def test_command_bot_request_boundary(monkeypatch, stage):
+    @contextmanager
+    def request():
+        if stage == "enter":
+            raise RuntimeError(TEXT_SENTINEL)
+        yield Event()
+        if stage == "interrupt":
+            raise KeyboardInterrupt
+        raise RuntimeError(TEXT_SENTINEL)
+
+    bot = command_bot("print('ok')")
+    monkeypatch.setattr(bot, "_request", request)
+    if stage == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            bot.ask(TEXT_SENTINEL)
+    else:
+        with pytest.raises(BotError) as caught:
+            bot.ask(TEXT_SENTINEL)
+        assert_safe_chain(caught.value, "Bot command failed.")
+        assert caught.value.code == "failed"
+
+
+def test_command_bot_normalizes_response_newlines():
+    bot = command_bot("import sys; sys.stdout.buffer.write(b'a\\r\\nb\\r\\n')")
+    assert bot.ask(TEXT_SENTINEL).text == "a\nb"
+
+
+def test_command_bot_constructs_public_error_after_handling_internal_errors():
+    module = ast.parse((ROOT / "src" / "groktalk" / "bot.py").read_text())
+    bot = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "CommandBot")
+    ask = next(node for node in bot.body if isinstance(node, ast.FunctionDef) and node.name == "ask")
+    calls = [
+        node for node in ast.walk(bot)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "BotError"
+    ]
+    raises = [
+        node for statement in ask.body if not isinstance(statement, (ast.Try, ast.With))
+        for node in ast.walk(statement) if isinstance(node, ast.Raise)
+    ]
+    assert len(calls) == 1
+    assert len(raises) == 1
+    assert raises[0].exc is calls[0]
+    assert isinstance(raises[0].cause, ast.Constant) and raises[0].cause.value is None

@@ -1,13 +1,65 @@
+from __future__ import annotations
+
 import os
 import select
 import signal
 import subprocess
 import time
-from contextlib import suppress
-from threading import Event, Thread
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass, field
+from threading import Event, Lock, Thread
+from typing import Literal
 
 from groktalk.errors import CommandError
 from groktalk.logs import log_event
+
+
+_PublicCode = Literal["timeout", "cancelled", "too_long", "failed"]
+_ErrorCode = Literal["timeout", "cancelled", "too_long", "failed", "start_failed", "encoding"]
+_ERROR_DETAILS: dict[_ErrorCode, tuple[_PublicCode, str]] = {
+    "timeout": ("timeout", "External command timed out."),
+    "cancelled": ("cancelled", "External command was cancelled."),
+    "too_long": ("too_long", "External command output is too long."),
+    "failed": ("failed", "External command failed."),
+    "start_failed": ("failed", "External command could not start."),
+    "encoding": ("failed", "External command text must be UTF-8."),
+}
+
+
+class _Failure(Exception):
+    def __init__(self, code: _ErrorCode) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class _InputPipe:
+    def __init__(self, fd: int) -> None:
+        self.fd: int | None = fd
+        self.lock = Lock()
+        self.closed = Event()
+
+    def close(self) -> None:
+        with self.lock:
+            fd, self.fd = self.fd, None
+            self.closed.set()
+            if fd is not None:
+                _close_fd(fd)
+
+
+@dataclass
+class _RunState:
+    process: subprocess.Popen[bytes] | None = None
+    pid: int | None = None
+    stdin: _InputPipe | None = None
+    stdout: int | None = None
+    stdin_bytes: int = 0
+    raw_total: int = 0
+    chunks: list[bytes] = field(default_factory=list)
+    returncode: int | None = None
+
+
+def normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def run_command(
@@ -19,119 +71,150 @@ def run_command(
     cancel_event: Event | None = None,
     max_bytes: int | None = None,
 ) -> bytes:
+    state = _RunState()
     started = time.monotonic()
-    status = "failed"
-    returncode = None
-    output_bytes = b""
-    process = None
+    code: _ErrorCode | None = "failed"
+    output = b""
     try:
-        if isinstance(input, str):
+        text_mode = isinstance(input, str)
+        if text_mode:
+            state.stdin_bytes = len(input.encode("utf-8", errors="replace"))
             stdin = input.encode("utf-8")
         else:
-            stdin = input
-        process = subprocess.Popen(
-            list(argv),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=False,
-            shell=False,
-            start_new_session=True,
-        )
-        output_bytes = _communicate(
-            process, stdin, timeout, cancel_event=cancel_event, max_bytes=max_bytes,
-        )
-        returncode = process.returncode
-        if returncode != 0:
-            raise CommandError("External command failed.")
-        status = "ok"
-        return output_bytes
-    except UnicodeEncodeError:
-        status = "failed"
-        raise CommandError("External command text must be UTF-8.") from None
-    except subprocess.TimeoutExpired:
-        status = "timeout"
-        if process is not None:
-            _kill_tree(process)
-        raise CommandError("External command timed out.", code="timeout") from None
-    except CommandError as exc:
-        status = exc.code
-        if process is not None and exc.code in {"timeout", "cancelled", "too_long"}:
-            _kill_tree(process)
-        raise
-    except (OSError, ValueError):
-        status = "start_failed"
-        if process is not None:
-            _kill_tree(process)
-        raise CommandError("External command could not start.") from None
+            stdin = input or b""
+            state.stdin_bytes = len(stdin)
+        _execute(state, argv, stdin, timeout, cancel_event, max_bytes)
+        output = _finish_output(state, text_mode)
+        code = None if state.returncode == 0 else "failed"
+    except Exception as exc:
+        code = _classify(exc, state)
     finally:
-        stdin_bytes = input.encode("utf-8", errors="replace") if isinstance(input, str) else input
-        log_event(
-            "command_end",
-            kind=kind,
-            status=status,
-            returncode=returncode,
-            elapsed_ms=(time.monotonic() - started) * 1000,
-            stdin_bytes=len(stdin_bytes or b""),
-            stdout_bytes=len(output_bytes),
-        )
+        if state.process is not None and state.returncode is None:
+            _terminate(state)
+        else:
+            _close_pipes(state)
+        with suppress(Exception):
+            stdout_bytes = state.raw_total
+            if state.returncode is not None and code != "encoding":
+                stdout_bytes = len(output)
+            log_event(
+                "command_end",
+                kind=kind,
+                status=code or "ok",
+                returncode=state.returncode,
+                elapsed_ms=(time.monotonic() - started) * 1000,
+                stdin_bytes=state.stdin_bytes,
+                stdout_bytes=stdout_bytes,
+            )
+
+    if code is not None:
+        raise _safe_error(code) from None
+    return output
 
 
+def _classify(exc: Exception, state: _RunState) -> _ErrorCode:
+    if isinstance(exc, _Failure):
+        return exc.code
+    if isinstance(exc, (UnicodeEncodeError, UnicodeDecodeError)):
+        return "encoding"
+    if state.process is None and isinstance(exc, (OSError, ValueError)):
+        return "start_failed"
+    return "failed"
 
-def _write_stdin(stream, data: bytes) -> None:
-    with suppress(OSError):
-        if data:
-            stream.write(data)
-        stream.close()
+
+def _safe_error(code: _ErrorCode) -> CommandError:
+    public_code, message = _ERROR_DETAILS[code]
+    return CommandError(message, code=public_code)
 
 
-def _communicate(
-    process: subprocess.Popen,
-    stdin: bytes | None,
+def _finish_output(state: _RunState, text_mode: bool) -> bytes:
+    output = b"".join(state.chunks)
+    if text_mode:
+        return normalize_newlines(output.decode("utf-8")).encode("utf-8")
+    return output
+
+
+def _close_fd(fd: int) -> None:
+    with suppress(Exception):
+        os.close(fd)
+
+
+def _close_pipes(state: _RunState) -> None:
+    if state.stdin is not None:
+        with suppress(Exception):
+            state.stdin.close()
+    if state.stdout is not None:
+        _close_fd(state.stdout)
+
+
+def _write_stdin(pipe: _InputPipe, data: bytes) -> None:
+    try:
+        pending = memoryview(data)
+        while pending:
+            try:
+                with pipe.lock:
+                    if pipe.fd is None:
+                        return
+                    pending = pending[os.write(pipe.fd, pending):]
+            except BlockingIOError:
+                pipe.closed.wait(0.01)
+    except Exception:
+        pass
+    finally:
+        with suppress(Exception):
+            pipe.close()
+
+
+def _execute(
+    state: _RunState,
+    argv: list[str] | tuple[str, ...],
+    stdin: bytes,
     timeout: float,
-    *,
     cancel_event: Event | None,
     max_bytes: int | None,
-) -> bytes:
-    if stdin is None:
-        stdin = b""
-    if process.stdin is not None:
-        writer = Thread(target=_write_stdin, args=(process.stdin, stdin), daemon=True)
-        writer.start()
-        process.stdin = None
+) -> None:
+    with ExitStack() as child_ends:
+        stdin_read, stdin_write = os.pipe()
+        child_ends.callback(_close_fd, stdin_read)
+        pipe = _InputPipe(stdin_write)
+        state.stdin = pipe
+        os.set_blocking(stdin_write, False)
+        stdout_read, stdout_write = os.pipe()
+        state.stdout = stdout_read
+        child_ends.callback(_close_fd, stdout_write)
+        process = subprocess.Popen(
+            list(argv), stdin=stdin_read, stdout=stdout_write,
+            stderr=subprocess.DEVNULL, shell=False, start_new_session=True,
+        )
+        state.process = process
+        state.pid = process.pid  # start_new_session makes this the pgid as well.
 
     deadline = time.monotonic() + timeout
-    chunks: list[bytes] = []
-    total = 0
-    stdout = process.stdout
-    if stdout is None:
-        raise CommandError("External command could not start.")
-
+    Thread(target=_write_stdin, args=(pipe, stdin), daemon=True).start()
+    poller = select.poll()
+    poller.register(stdout_read, select.POLLIN | select.POLLHUP | select.POLLERR)
     stdout_open = True
     while True:
+        # Keep the pid reserved while a descendant may still hold stdout open.
+        if not stdout_open:
+            state.returncode = process.poll()
+            if state.returncode is not None:
+                return
         if cancel_event is not None and cancel_event.is_set():
-            raise CommandError("External command was cancelled.", code="cancelled")
+            raise _Failure("cancelled")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise subprocess.TimeoutExpired(process.args, timeout)
-        poller = select.poll()
-        if stdout_open:
-            poller.register(stdout, select.POLLIN | select.POLLHUP | select.POLLERR)
-        events = poller.poll(int(min(0.05, remaining) * 1000))
-        if stdout_open and events:
-            data = os.read(stdout.fileno(), 4096)
-            if not data:
-                stdout_open = False
+            raise _Failure("timeout")
+        if poller.poll(int(min(0.05, remaining) * 1000)):
+            data = os.read(stdout_read, 4096)
+            if data:
+                state.raw_total += len(data)
+                if max_bytes is not None and state.raw_total > max_bytes:
+                    raise _Failure("too_long")
+                state.chunks.append(data)
             else:
-                total += len(data)
-                if max_bytes is not None and total > max_bytes:
-                    raise CommandError("External command output is too long.", code="too_long")
-                chunks.append(data)
-        if process.poll() is not None and not stdout_open:
-            break
-
-    process.returncode = process.poll()
-    return b"".join(chunks)
+                stdout_open = False
+                poller.unregister(stdout_read)
 
 
 def _ps_command() -> str | None:
@@ -141,57 +224,63 @@ def _ps_command() -> str | None:
     return None
 
 
-def _descendants(root_pid: int) -> list[int]:
+def _descendants(root_pid: int, deadline: float) -> list[tuple[int, int]]:
     ps = _ps_command()
     if ps is None:
-        return [root_pid]
-    try:
-        completed = subprocess.run(
-            [ps, "-axo", "pid=,ppid="],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=2,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return [root_pid]
-    children: dict[int, list[int]] = {}
+        return []
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return []
+    completed = subprocess.run(
+        [ps, "-axo", "pid=,ppid=,pgid="], capture_output=True, check=True,
+        timeout=remaining,
+    )
+    children: dict[int, list[tuple[int, int]]] = {}
     for line in completed.stdout.splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        try:
-            pid, ppid = int(parts[0]), int(parts[1])
-        except ValueError:
-            continue
-        children.setdefault(ppid, []).append(pid)
-    found = [root_pid]
+        if time.monotonic() >= deadline:
+            return []
+        with suppress(ValueError):
+            pid, parent, group = map(int, line.split())
+            children.setdefault(parent, []).append((pid, group))
+    found = []
     stack = [root_pid]
     seen = {root_pid}
-    while stack:
-        current = stack.pop()
-        for child in children.get(current, []):
-            if child not in seen:
-                seen.add(child)
-                found.append(child)
-                stack.append(child)
+    while stack and time.monotonic() < deadline:
+        for pid, group in children.get(stack.pop(), ()):
+            if pid not in seen:
+                seen.add(pid)
+                found.append((pid, group))
+                stack.append(pid)
     return found
 
 
-def _kill_tree(process: subprocess.Popen) -> None:
-    pids = _descendants(process.pid)
-    with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
-    for pid in pids:
-        with suppress(ProcessLookupError, PermissionError):
-            os.kill(pid, signal.SIGKILL)
-    # A late fork can appear after the first pass.
-    for pid in _descendants(process.pid):
-        with suppress(ProcessLookupError, PermissionError):
-            os.kill(pid, signal.SIGKILL)
-    for stream in (process.stdin, process.stdout, process.stderr):
-        if stream is not None:
-            with suppress(OSError):
-                stream.close()
-    with suppress(OSError, subprocess.TimeoutExpired):
-        process.wait(timeout=1)
+def _terminate(state: _RunState) -> None:
+    deadline = time.monotonic() + 1
+    process, pid = state.process, state.pid
+    if process is not None and pid is not None:
+        # Read parentage while the direct child can still identify detached descendants.
+        descendants: list[tuple[int, int]] = []
+        with suppress(Exception):
+            descendants = _descendants(pid, min(deadline, time.monotonic() + 0.25))
+        group_killed = False
+        try:
+            os.killpg(pid, signal.SIGKILL)
+            group_killed = True
+        except Exception:
+            if process.returncode is None:
+                with suppress(Exception):
+                    os.kill(pid, signal.SIGKILL)
+        for descendant, group in descendants:
+            if time.monotonic() >= deadline:
+                break
+            if group_killed and group == pid:
+                continue
+            with suppress(Exception):
+                if os.getpgid(descendant) == group:
+                    os.kill(descendant, signal.SIGKILL)
+    _close_pipes(state)
+    if process is not None:
+        with suppress(Exception):
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                process.wait(timeout=remaining)

@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 from threading import Event, Lock
 
-from groktalk.commands import run_command
+from groktalk.commands import normalize_newlines, run_command
 from groktalk.errors import BotError, CommandError
 from groktalk.types import BotHealth, BotReply
 
@@ -80,29 +80,36 @@ class CommandBot(_CancellableBot):
         self.timeout = timeout
 
     def ask(self, text: str) -> BotReply:
-        with self._request() as event:
-            if not self.argv:
-                raise BotError("failed")
-            try:
-                question = (text.rstrip("\n") + "\n").encode("utf-8")
-                output = run_command(
-                    self.argv,
-                    input=question,
-                    timeout=self.timeout,
-                    kind="bot",
-                    cancel_event=event,
-                    max_bytes=65536,
-                )
-            except CommandError as exc:
-                raise BotError(exc.code) from None
-            except UnicodeEncodeError:
-                raise BotError("failed") from None
+        try:
+            with self._request() as event:
+                code, answer = self._ask_once(text, event)
+            if code == "ok":
+                return BotReply(text=answer)
+        except Exception:
+            code = "failed"
+        raise BotError(code) from None
 
-            try:
-                answer = output.decode("utf-8")
-            except UnicodeDecodeError:
-                raise BotError("encoding") from None
-            return _reply(answer)
+    def _ask_once(self, text: str, event: Event) -> tuple[str, str]:
+        if not self.argv:
+            return "failed", ""
+        try:
+            question = (text.rstrip("\n") + "\n").encode("utf-8")
+            output = run_command(
+                self.argv,
+                input=question,
+                timeout=self.timeout,
+                kind="bot",
+                cancel_event=event,
+                max_bytes=65536,
+            )
+            answer = normalize_newlines(output.decode("utf-8")).strip()
+        except CommandError as exc:
+            return exc.code, ""
+        except UnicodeDecodeError:
+            return "encoding", ""
+        except Exception:
+            return "failed", ""
+        return ("ok", answer) if answer else ("empty", "")
 
     def health(self) -> BotHealth:
         if not self.argv:

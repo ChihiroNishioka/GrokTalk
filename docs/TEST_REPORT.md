@@ -93,4 +93,8 @@ Mac mini での実行は未です。
 
 GrokBot 側は変更していない。実 GrokBot 接続と Mac mini での実機検証は未。EOF 修正後の手元確認: `bash scripts/check_pii.sh` は exit 0。ステージ済み gitleaks は no leaks found。
 
-stdout を閉じて動き続けるコマンドでも timeout と cancel が効く。親が先に終了して別セッションの孫だけが残る既知の制限は、未対応のまま残している。
+stdout を閉じて動き続けるコマンドでも timeout と cancel が効く。GREEN 4 が保証する範囲は、直接の子、同じプロセスグループ、終了処理中に子からたどれて確認できた子孫。保証しない範囲には、親が先に終了し、別セッションの孫が init や launchd に引き取られる既知の制限が含まれる。その孫が stdout を保持していても、呼び出しは timeout で戻る。
+
+再設計後、`uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各182件成功、skip 0。例外連鎖とログ、終了処理の障害、UTF-8 と改行、親の終了後に標準出力を保持する孫を確認した。実機検証は未。
+
+再設計後の手元確認: `bash scripts/check_pii.sh` は exit 0。ステージ済み gitleaks は no leaks found。今回の差分の GitHub Actions は push 後に記録する。

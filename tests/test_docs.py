@@ -147,3 +147,15 @@ def test_launchd_readme_documents_approval_and_local_port():
     deploy = read("deploy/macos/README.md")
     for phrase in ("Mac mini", "持ち主の承認", "--apply", "18731", "127.0.0.1", "実機未検証"):
         assert phrase in deploy
+
+
+def test_external_command_docs_define_process_cleanup_limits():
+    architecture = read("docs/ARCHITECTURE.md")
+    report = read("docs/TEST_REPORT.md")
+    for doc, heading in (
+        (architecture, "## 外部コマンドの境界"),
+        (report, "## P3-2 Bot アダプタ"),
+    ):
+        section = doc.split(heading, 1)[1].split("\n## ", 1)[0]
+        for phrase in ("既知の制限", "別セッション", "親が先に終了", "保証する範囲", "保証しない範囲"):
+            assert phrase in section
