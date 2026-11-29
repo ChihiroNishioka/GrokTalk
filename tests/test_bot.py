@@ -279,3 +279,47 @@ def test_docs_bot_contract():
     assert all(name in protocol for name in ("ask", "health", "cancel", "未確認"))
     assert all(name in webhook for name in ("reply_token", "未確認"))
     assert not re.search(r"https?://", doc)
+
+
+def test_too_long_stops_a_running_command():
+    code = (
+        "import sys, time; sys.stdout.buffer.write(b'a' * 65537); sys.stdout.buffer.flush(); "
+        "time.sleep(20)"
+    )
+    bot = CommandBot((sys.executable, "-c", code), timeout=8)
+    started = time.monotonic()
+    with pytest.raises(BotError) as raised:
+        bot.ask("q")
+    assert raised.value.code == "too_long"
+    assert time.monotonic() - started < 4
+
+
+def test_timeout_kills_grandchild_in_new_session(tmp_path):
+    marker = tmp_path / "grandchild-pid"
+    script = tmp_path / "spawn.py"
+    script.write_text(
+        "import os, time, pathlib, sys\n"
+        "child = os.fork()\n"
+        "if child == 0:\n"
+        "    os.setsid()\n"
+        "    pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+        "    time.sleep(20)\n"
+        "else:\n"
+        "    os.waitpid(child, 0)\n"
+    )
+    with pytest.raises(CommandError, match=r"^External command timed out\.$"):
+        run_command((sys.executable, str(script), str(marker)), input=None, timeout=0.5)
+    deadline = time.time() + 2
+    while time.time() < deadline and not marker.exists():
+        time.sleep(0.05)
+    assert marker.exists()
+    pid = int(marker.read_text())
+    gone = False
+    for _ in range(20):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            gone = True
+            break
+        time.sleep(0.1)
+    assert gone

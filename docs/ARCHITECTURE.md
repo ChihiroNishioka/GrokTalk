@@ -34,7 +34,7 @@ Phase 0では `MockTransport`、`RawPcmCodec`、`MockStt`、`MockBot`、`MockTts
 | `health()` | `BotHealth(ok, reason)` を返します。理由は `ready`、`not_configured`、`not_executable`、`unhealthy` のいずれかです。外部コマンドの起動や例外の送出はありません。 |
 | `cancel()` | 進行中の要求の取り消しを指示します。繰り返し呼べます。待機中の要求がなければ無操作です。 |
 
-会話パイプラインは `ask()` を呼びます。`MockBot` は固定応答やエラーを再現でき、呼び出し回数を数えます。`CommandBot` は `GROKTALK_BOT_COMMAND` の JSON 配列を引数に使い、質問を UTF-8 と改行で標準入力に渡します。標準出力の上限は 65536 バイトです。標準エラーは破棄します。`GROKTALK_BOT_TIMEOUT` の既定値は 120 秒です。コマンドはシェルを介さず新しいセッションで起動し、タイムアウトと取り消しではプロセスグループを終了します。GrokBot との互換性は未確認です。
+会話パイプラインは `ask()` を呼びます。`MockBot` は固定応答やエラーを再現でき、呼び出し回数を数えます。`CommandBot` は `GROKTALK_BOT_COMMAND` の JSON 配列を引数に使い、質問を UTF-8 と改行で標準入力に渡します。標準出力が 65536 バイトを超えた時点で受信を打ち切り、`too_long` とします。標準エラーは破棄します。`GROKTALK_BOT_TIMEOUT` の既定値は 120 秒です。コマンドはシェルを介さず新しいセッションで起動し、タイムアウトと取り消しではプロセスグループを終了します。GrokBot との互換性は未確認です。
 
 ### 将来の webhook
 

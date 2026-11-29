@@ -86,15 +86,18 @@ class CommandBot(_CancellableBot):
             try:
                 question = (text.rstrip("\n") + "\n").encode("utf-8")
                 output = run_command(
-                    self.argv, input=question, timeout=self.timeout, cancel_event=event
+                    self.argv,
+                    input=question,
+                    timeout=self.timeout,
+                    kind="bot",
+                    cancel_event=event,
+                    max_bytes=65536,
                 )
             except CommandError as exc:
                 raise BotError(exc.code) from None
             except UnicodeEncodeError:
                 raise BotError("failed") from None
 
-            if len(output) > 65536:
-                raise BotError("too_long")
             try:
                 answer = output.decode("utf-8")
             except UnicodeDecodeError:

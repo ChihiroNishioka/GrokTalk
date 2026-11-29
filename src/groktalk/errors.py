@@ -11,7 +11,7 @@ class ConfigError(GrokTalkError):
 
 class CommandError(GrokTalkError):
     def __init__(
-        self, message: str, *, code: Literal["timeout", "failed", "cancelled"] = "failed"
+        self, message: str, *, code: Literal["timeout", "failed", "cancelled", "too_long"] = "failed"
     ) -> None:
         super().__init__(message)
         self.code = code

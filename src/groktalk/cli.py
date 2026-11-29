@@ -1,6 +1,7 @@
 import argparse
 import json
 import sys
+import time
 import wave
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from groktalk.commands import run_command
 from groktalk.config import load_config
 from groktalk.errors import ConfigError, GrokTalkError
 from groktalk.link.mock import MockTransport
+from groktalk.logs import configure_logging, log_event, resolve_log_dir
 from groktalk.pipeline import run_turn
 from groktalk.stt import CommandStt, MockStt
 from groktalk.tts import CommandTts, MockTts
@@ -65,6 +67,18 @@ def _pipeline_conversation(path: Path, mock: bool):
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(sys.argv[1:] if argv is None else argv)
+    configure_logging(resolve_log_dir())
+    started = time.monotonic()
+    log_event("cli_start", mode=args.mode, mock=getattr(args, "mock", False))
+    exit_code = 1
+    try:
+        exit_code = _run(args)
+        return exit_code
+    finally:
+        log_event("cli_end", exit_code=exit_code, elapsed_ms=(time.monotonic() - started) * 1000)
+
+
+def _run(args: argparse.Namespace) -> int:
     try:
         if args.mode == "analyze":
             print(json.dumps(analyze(args.pcap), ensure_ascii=False, indent=2))
@@ -97,7 +111,8 @@ def converse(path: str | Path, mock: bool = False) -> str:
     if config.stt_command is None or config.bot_command is None:
         raise ConfigError("STT and bot command settings are required.")
     try:
-        transcription = run_command(config.stt_command, input=f"{path}\n", timeout=config.stt_timeout).decode("utf-8").strip()
+        output = run_command(config.stt_command, input=f"{path}\n", timeout=config.stt_timeout, kind="stt")
+        transcription = output.decode("utf-8").strip()
     except UnicodeDecodeError as exc:
         raise ConfigError("STT command output must be UTF-8.") from exc
     if not transcription:

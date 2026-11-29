@@ -109,10 +109,41 @@ def test_runtime_dependencies_and_python_imports_match_phase_zero_contract():
 
 
 def test_grokwatch_is_not_imported_or_referenced_by_runtime_scripts():
-    paths = [*(ROOT / "src").rglob("*.py"), *(ROOT / "scripts").rglob("*.sh")]
+    paths = [*(ROOT / "src").rglob("*.py"), *(ROOT / "scripts").rglob("*.sh"), *(ROOT / "deploy").rglob("*")]
     sources = [path for path in paths if path.is_file()]
     assert all("GrokWatch" not in path.read_text(encoding="utf-8") for path in sources)
     result = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True)
     tracked = [item.decode() for item in result.stdout.split(b"\0") if item]
     forbidden = (".pcap", ".pcapng", ".wav", ".aiff", ".m4a", ".env")
     assert not any(path.endswith(forbidden) for path in tracked)
+
+
+def test_test_report_marks_logging_hardware_results_unverified():
+    report = read("docs/TEST_REPORT.md")
+    _, section = report.split("## P4-2 ログ", 1)
+    section = section.split("\n## ", 1)[0]
+    assert "| 項目 | 実装済み | テスト済み | 実機検証済み |" in section
+    rows = [line.split("|")[1:-1] for line in section.splitlines() if line.startswith("| ")][1:]
+    assert [row[0].strip() for row in rows] == [
+        "本文を出さないログ", "ローテーション", "ログ先（macOS）", "CLI・パイプライン接続",
+    ]
+    assert all(len(row) == 4 and row[-1].strip() == "未" for row in rows)
+
+
+def test_launchd_test_report_keeps_hardware_unverified():
+    report = read("docs/TEST_REPORT.md")
+    section = report.split("## P4-3 launchd 雛形\n", 1)[1].split("\n## ", 1)[0]
+    table = [line for line in section.splitlines() if line.startswith("| ")]
+    assert table[0] == "| 項目 | 実装済み | テスト済み | 実機検証済み |"
+    rows = [line.split("|")[1:-1] for line in table[1:] if "---" not in line]
+    assert [row[0].strip() for row in rows] == [
+        "plist テンプレート", "install/uninstall/status", "launchctl 呼び出し", "ポート予約",
+    ]
+    assert all(row[-1].strip() == "未" for row in rows)
+
+
+def test_launchd_readme_documents_approval_and_local_port():
+    assert "(deploy/macos/README.md)" in read("README.md")
+    deploy = read("deploy/macos/README.md")
+    for phrase in ("Mac mini", "持ち主の承認", "--apply", "18731", "127.0.0.1", "実機未検証"):
+        assert phrase in deploy

@@ -25,6 +25,7 @@ class CommandTts:
                 ("say", "-v", "Kyoko", "--data-format=LEI16@16000", "-o", str(output_path), "-f", "-"),
                 input=text,
                 timeout=self.timeout,
+                kind="tts",
             )
             try:
                 return read_wav(output_path)
@@ -36,4 +37,5 @@ class CommandTts:
             ("say", "-v", "Kyoko", "-o", str(output), "-f", "-"),
             input=text,
             timeout=self.timeout,
+            kind="tts",
         )
