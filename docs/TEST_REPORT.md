@@ -97,4 +97,4 @@ stdout を閉じて動き続けるコマンドでも timeout と cancel が効�
 
 再設計後、`uv run --python 3.10 pytest -q` と `uv run --python 3.13 pytest -q` は各182件成功、skip 0。例外連鎖とログ、終了処理の障害、UTF-8 と改行、親の終了後に標準出力を保持する孫を確認した。実機検証は未。
 
-再設計後の手元確認: `bash scripts/check_pii.sh` は exit 0。ステージ済み gitleaks は no leaks found。今回の差分の GitHub Actions は push 後に記録する。
+再設計後の手元確認: `bash scripts/check_pii.sh` は exit 0。ステージ済み gitleaks は no leaks found。この HEAD の GitHub Actions は、[テスト](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46222930873) と [秘密と個人情報の検査](https://github.com/ChihiroNishioka/GrokTalk/actions/runs/46222930861) が成功した。
