@@ -1,4 +1,5 @@
 import ast
+import errno
 import json
 import os
 from pathlib import Path
@@ -226,8 +227,7 @@ def test_cleanup_failures_preserve_command_error(monkeypatch, command_logs, stat
         monkeypatch.setattr(os, "killpg", lambda *_: fail(error))
     if fault == "kill":
         # Force the direct-child fallback and then fail its signal.
-        def signal_group(pid, sig):
-            original_kill(pid, sig)
+        def signal_group(*_):
             raise PermissionError
 
         monkeypatch.setattr(os, "killpg", signal_group)
@@ -309,7 +309,8 @@ def test_running_command_cleans_up_on_unexpected_failure(monkeypatch, command_lo
                     process.wait(timeout=1)
 
 
-def test_stdin_write_failure_does_not_reach_excepthook(monkeypatch, capsys):
+@pytest.mark.parametrize("error_number", [None, errno.EBADF, errno.ECONNRESET])
+def test_stdin_write_failure_does_not_reach_excepthook(monkeypatch, capsys, error_number):
     import threading
 
     attempted = Event()
@@ -320,7 +321,9 @@ def test_stdin_write_failure_does_not_reach_excepthook(monkeypatch, capsys):
 
     def fail(*_args):
         attempted.set()
-        raise RuntimeError(TEXT_SENTINEL)
+        if error_number is None:
+            raise RuntimeError(TEXT_SENTINEL)
+        raise OSError(error_number, TEXT_SENTINEL)
 
     def write(fd, data):
         if data == TEXT_SENTINEL.encode():
@@ -348,6 +351,35 @@ def test_stdin_write_failure_does_not_reach_excepthook(monkeypatch, capsys):
 def test_child_can_close_stdin_without_reading_and_return_output():
     argv = child_argv("import os, time; os.close(0); time.sleep(0.1); print('ok')")
     assert run_command(argv, input=b"x" * 1048576, timeout=2) == b"ok\n"
+
+
+def test_stdin_writer_still_alive_after_join_fails_command(monkeypatch, command_logs):
+    release = Event()
+    started = Event()
+    writers = []
+
+    class Writer(Thread):
+        def run(self):
+            started.set()
+            release.wait(3)
+            super().run()
+
+        def join(self, timeout=None):
+            assert started.wait(1)
+            assert self.is_alive()
+            writers.append(self)
+
+    monkeypatch.setattr(commands, "Thread", Writer)
+    try:
+        with pytest.raises(CommandError) as caught:
+            run_command(child_argv("print('ok')"), input=b"x", timeout=1)
+        assert writers
+        assert caught.value.code == "failed"
+        assert_command_log(command_logs, "failed")
+    finally:
+        release.set()
+        for writer in writers:
+            Thread.join(writer, timeout=2)
 
 
 @pytest.mark.parametrize("stdin,exit_code,payload,expected,status", [
@@ -509,8 +541,10 @@ def test_grandchild_keeps_stdout_after_parent_exits(tmp_path, status, detached):
         assert caught.value.code == status
         assert time.monotonic() - started < 2
         assert pid_file.exists()
-        if not detached:
-            pid = int(pid_file.read_text())
+        pid = int(pid_file.read_text())
+        if detached:
+            os.kill(pid, 0)
+        else:
             deadline = time.monotonic() + 1
             while time.monotonic() < deadline:
                 try:
@@ -577,26 +611,111 @@ def test_terminate_signals_only_its_group_or_its_unreaped_child(monkeypatch, gro
                 child.wait(timeout=1)
 
 
-def test_terminate_wait_uses_remaining_time_and_returns_near_one_second(monkeypatch):
+@pytest.mark.parametrize("child_state,expected", [
+    ("returncode", []),
+    ("child_process_error", ["waitid"]),
+    ("echild", ["waitid"]),
+    ("running", ["waitid", "killpg", "wait"]),
+    ("zombie", ["waitid", "killpg", "wait"]),
+    ("reaped_after_killpg_failure", ["waitid", "killpg", "waitid"]),
+    ("waitid_missing_running", ["poll", "killpg", "wait"]),
+    ("waitid_missing_reaped", ["poll"]),
+    ("waitid_enosys", ["waitid", "poll", "killpg", "wait"]),
+    ("waitid_error", ["waitid"]),
+])
+def test_cleanup_signals_only_unreaped_children(monkeypatch, child_state, expected):
+    calls = []
+    for name, default in (("P_PID", 1), ("WEXITED", 4), ("WNOHANG", 1), ("WNOWAIT", 8)):
+        monkeypatch.setattr(os, name, getattr(os, name, default), raising=False)
+
+    class Child:
+        pid = 42
+        returncode = 0 if child_state == "returncode" else None
+
+        def poll(self):
+            calls.append("poll")
+            if child_state == "waitid_missing_reaped":
+                self.returncode = 0
+            return self.returncode
+
+        def wait(self, *, timeout):
+            calls.append("wait")
+            assert timeout >= 0
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    def waitid(idtype, pid, options):
+        assert (idtype, pid, options) == (os.P_PID, Child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        calls.append("waitid")
+        if child_state == "child_process_error":
+            raise ChildProcessError
+        if child_state == "echild" or (
+            child_state == "reaped_after_killpg_failure" and "killpg" in calls
+        ):
+            raise OSError(errno.ECHILD, "no child")
+        if child_state == "waitid_enosys":
+            raise OSError(errno.ENOSYS, "unavailable")
+        if child_state == "waitid_error":
+            raise OSError(errno.EIO, "unexpected error")
+        return object() if child_state == "zombie" else None
+
+    def killpg(pgid, sig):
+        calls.append("killpg")
+        assert (pgid, sig) == (Child.pid, signal.SIGKILL)
+        if child_state == "reaped_after_killpg_failure":
+            raise ProcessLookupError
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: Child())
+    if child_state.startswith("waitid_missing"):
+        monkeypatch.delattr(os, "waitid", raising=False)
+    else:
+        monkeypatch.setattr(os, "waitid", waitid, raising=False)
+    monkeypatch.setattr(os, "killpg", killpg)
+    monkeypatch.setattr(os, "kill", lambda *_: calls.append("kill"))
+
+    with pytest.raises(CommandError) as caught:
+        run_command(child_argv(""), input=None, timeout=0)
+    assert caught.value.code == "timeout"
+    assert calls == expected
+
+
+@pytest.mark.parametrize("status", ["timeout", "cancelled"])
+def test_interrupted_command_shares_one_second_between_join_and_wait(monkeypatch, status):
     waits = []
+    joins = []
+    event = Event()
+    if status == "cancelled":
+        event.set()
 
     class Child:
         pid = 42
         returncode = None
 
-        def wait(self, timeout=None):
-            waits.append(timeout)
-            if timeout is not None:
-                time.sleep(timeout)
-                raise subprocess.TimeoutExpired([], timeout)
+        def poll(self):
+            return None
 
+        def wait(self, *, timeout):
+            waits.append(timeout)
+            time.sleep(timeout)
+            raise subprocess.TimeoutExpired([], timeout)
+
+    class Writer(Thread):
+        def join(self, timeout=None):
+            joins.append(timeout)
+            time.sleep(min(0.55, timeout))
+            super().join(timeout=0)
+
+    monkeypatch.setattr(commands, "Thread", Writer)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: Child())
+    monkeypatch.setattr(os, "waitid", lambda *_: None, raising=False)
     monkeypatch.setattr(os, "killpg", lambda *_: time.sleep(0.05))
-    monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("Unexpected PID signal"))
-    child = Child()
-    state = commands._RunState(process=child, pgid=child.pid)
     started = time.monotonic()
-    commands._terminate(state)
+    with pytest.raises(CommandError) as caught:
+        run_command(child_argv(""), input=None, timeout=0 if status == "timeout" else 2, cancel_event=event)
     elapsed = time.monotonic() - started
+    assert caught.value.code == status
+    assert len(joins) == 1
+    assert 0.9 <= joins[0] <= 1
     assert len(waits) == 1
-    assert 0 < waits[0] <= 0.95
-    assert elapsed < 1.15
+    assert 0 < waits[0] <= 0.45
+    assert 0.9 <= elapsed <= 1.2

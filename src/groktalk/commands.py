@@ -54,6 +54,7 @@ class _RunState:
     pgid: int | None = None
     stdin: _InputPipe | None = None
     stdout: int | None = None
+    writer: Thread | None = None
     stdin_bytes: int = 0
     raw_total: int = 0
     chunks: list[bytes] = field(default_factory=list)
@@ -85,18 +86,17 @@ def run_command(
         else:
             stdin = input or b""
             state.stdin_bytes = len(stdin)
-        _execute(state, argv, stdin, timeout, cancel_event, max_bytes)
-        if state.stdin is not None and state.stdin.failed:
+        try:
+            _execute(state, argv, stdin, timeout, cancel_event, max_bytes)
+        finally:
+            writer_finished = _cleanup(state)
+        if not writer_finished or (state.stdin is not None and state.stdin.failed):
             raise _Failure("failed")
         output = _finish_output(state, text_mode)
         code = None if state.returncode == 0 else "failed"
     except Exception as exc:
         code = _classify(exc, state)
     finally:
-        if state.process is not None and state.returncode is None:
-            _terminate(state)
-        else:
-            _close_pipes(state)
         with suppress(Exception):
             stdout_bytes = state.raw_total
             if state.returncode is not None and code != "encoding":
@@ -165,7 +165,7 @@ def _write_stdin(pipe: _InputPipe, data: bytes) -> None:
     except BrokenPipeError:
         pass
     except OSError as exc:
-        if exc.errno not in {errno.EPIPE, errno.ECONNRESET, errno.EBADF}:
+        if exc.errno != errno.EPIPE:
             pipe.failed = True
     except Exception:
         pipe.failed = True
@@ -201,50 +201,75 @@ def _execute(
     deadline = time.monotonic() + timeout
     writer = Thread(target=_write_stdin, args=(pipe, stdin), daemon=True)
     writer.start()
-    try:
-        poller = select.poll()
-        poller.register(stdout_read, select.POLLIN | select.POLLHUP | select.POLLERR)
-        stdout_open = True
-        while True:
-            # Keep the pid reserved while a descendant may still hold stdout open.
-            if not stdout_open:
-                state.returncode = process.poll()
-                if state.returncode is not None:
-                    return
-            if cancel_event is not None and cancel_event.is_set():
-                raise _Failure("cancelled")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise _Failure("timeout")
-            if poller.poll(int(min(0.05, remaining) * 1000)):
-                data = os.read(stdout_read, 4096)
-                if data:
-                    state.raw_total += len(data)
-                    if max_bytes is not None and state.raw_total > max_bytes:
-                        raise _Failure("too_long")
-                    state.chunks.append(data)
-                else:
-                    stdout_open = False
-                    poller.unregister(stdout_read)
-    finally:
-        # Closing our end also wakes the writer if a descendant still has stdin open.
-        pipe.close()
-        writer.join(timeout=1)
+    state.writer = writer
+    poller = select.poll()
+    poller.register(stdout_read, select.POLLIN | select.POLLHUP | select.POLLERR)
+    stdout_open = True
+    while True:
+        # Keep the pid reserved while a descendant may still hold stdout open.
+        if not stdout_open:
+            state.returncode = process.poll()
+            if state.returncode is not None:
+                return
+        if cancel_event is not None and cancel_event.is_set():
+            raise _Failure("cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _Failure("timeout")
+        if poller.poll(int(min(0.05, remaining) * 1000)):
+            data = os.read(stdout_read, 4096)
+            if data:
+                state.raw_total += len(data)
+                if max_bytes is not None and state.raw_total > max_bytes:
+                    raise _Failure("too_long")
+                state.chunks.append(data)
+            else:
+                stdout_open = False
+                poller.unregister(stdout_read)
 
 
-def _terminate(state: _RunState) -> None:
+def _cleanup(state: _RunState) -> bool:
+    # Closing our end wakes the writer even if a descendant still has stdin open.
+    _close_pipes(state)
+    writer = state.writer
     deadline = time.monotonic() + 1
-    process, pgid = state.process, state.pgid
-    if process is not None and pgid is not None and process.returncode is None:
+    try:
+        if writer is None:
+            return True
+        writer.join(timeout=max(0, deadline - time.monotonic()))
+        return not writer.is_alive()
+    finally:
+        if state.process is not None and state.pgid is not None:
+            _terminate(state.process, state.pgid, deadline)
+
+
+def _child_is_unreaped(process: subprocess.Popen[bytes]) -> bool:
+    if process.returncode is not None:
+        return False
+    try:
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        return True
+    except ChildProcessError:
+        return False
+    except OSError as exc:
+        if exc.errno != errno.ENOSYS:
+            return False
+    except (AttributeError, NotImplementedError):
+        pass
+    return process.poll() is None
+
+
+def _terminate(process: subprocess.Popen[bytes], pgid: int, deadline: float) -> None:
+    with suppress(Exception):
+        # Leave an exited child unreaped until after signaling its group.
+        if not _child_is_unreaped(process):
+            return
         try:
             os.killpg(pgid, signal.SIGKILL)
         except Exception:
-            if process.returncode is None:
-                with suppress(Exception):
+            with suppress(Exception):
+                if _child_is_unreaped(process):
                     os.kill(process.pid, signal.SIGKILL)
-    _close_pipes(state)
-    if process is not None:
-        with suppress(Exception):
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                process.wait(timeout=remaining)
+                else:
+                    return
+        process.wait(timeout=max(0, deadline - time.monotonic()))
