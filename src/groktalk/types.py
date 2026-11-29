@@ -56,6 +56,12 @@ class BotReply:
 
 
 @dataclass(frozen=True)
+class BotHealth:
+    ok: bool
+    reason: Literal["ready", "not_configured", "not_executable", "unhealthy"]
+
+
+@dataclass(frozen=True)
 class TurnResult:
     ok: bool
     transcript: str | None = None
@@ -91,7 +97,14 @@ class Stt(Protocol):
 
 
 class Bot(Protocol):
-    def ask(self, text: str) -> BotReply: ...
+    def ask(self, text: str) -> BotReply:
+        """前後の空白を除いた空でない応答を返す。失敗時は BotError を送出する。"""
+
+    def health(self) -> BotHealth:
+        """コマンドを起動せず、例外を送出せずに状態を返す。"""
+
+    def cancel(self) -> None:
+        """進行中の要求を止める。繰り返し呼べる。"""
 
 
 class Tts(Protocol):

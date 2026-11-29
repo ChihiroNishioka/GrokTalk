@@ -142,6 +142,17 @@ def test_turn_end_reports_outcome(log_dir, kind):
     assert_no_canaries(log_dir)
 
 
+
+def test_turn_maps_bot_error_as_command_error(log_dir):
+    configure_logging(log_dir)
+    from groktalk.bot import MockBot
+    result = run_turn(MockTransport(), RawPcmCodec(), MockStt(), MockBot(error="timeout"), MockTts())
+    assert not result.ok
+    assert result.error == "Bot timed out."
+    assert records(log_dir)[-1]["error_kind"] == "command_error"
+    assert_no_canaries(log_dir)
+
+
 def test_turn_maps_other_groktalk_errors(log_dir):
     configure_logging(log_dir)
 

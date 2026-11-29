@@ -26,7 +26,7 @@ FIELDS = frozenset({
 })
 TOKENS = frozenset({
     "analyze", "conversation", "stt", "bot", "tts", "command", "ok", "timeout",
-    "start_failed", "failed", "none", "capture_incomplete", "empty_transcript",
+    "start_failed", "failed", "cancelled", "too_long", "encoding", "none", "capture_incomplete", "empty_transcript",
     "empty_reply", "config_error", "command_error", "link_error", "unexpected",
 })
 
